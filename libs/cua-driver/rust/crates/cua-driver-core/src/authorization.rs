@@ -1480,7 +1480,9 @@ pub fn status_json_with_provider(authorization_host: Option<&'static str>) -> se
                 );
                 target.insert(
                     format!("{layer}_policy_locked_reason"),
-                    serde_json::json!(source.as_ref().and_then(crate::policy::PolicySource::reason)),
+                    serde_json::json!(source
+                        .as_ref()
+                        .and_then(crate::policy::PolicySource::reason)),
                 );
             }
         }
