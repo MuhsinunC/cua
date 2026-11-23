@@ -391,6 +391,8 @@ mod tests {
         load_fixed_file(home, USER_POLICY_FILE).expect_err("the layer must not load")
     }
 
+    // A root-owned build refuses the account-owned folders first.
+    #[cfg(not(feature = "fixed-policy-root-owned"))]
     #[test]
     fn a_symlinked_policy_folder_is_reported_as_a_symbolic_link() {
         let home = home();
@@ -407,6 +409,8 @@ mod tests {
         assert!(failure.file_present);
     }
 
+    // A root-owned build refuses the account-owned folders first.
+    #[cfg(not(feature = "fixed-policy-root-owned"))]
     #[test]
     fn a_symlinked_policy_file_is_reported_as_a_symbolic_link() {
         let home = home();
@@ -423,6 +427,8 @@ mod tests {
         );
     }
 
+    // A root-owned build refuses the account-owned folders first.
+    #[cfg(not(feature = "fixed-policy-root-owned"))]
     #[test]
     fn a_missing_policy_file_is_absent() {
         let home = home();
