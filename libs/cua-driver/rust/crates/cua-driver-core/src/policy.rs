@@ -174,7 +174,7 @@ impl PolicySource {
 
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::BuiltInLocked { reason } => Some(reason),
+            Self::BuiltInLocked { reason } => Some(reason.as_str()),
             _ => None,
         }
     }
