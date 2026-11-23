@@ -2472,11 +2472,10 @@ pub(crate) fn wait_for_release(socket_path: &str) {
     }
 }
 
-/// Print where a policy layer came from when it is not the environment
-/// variable (builds with the `fixed-policy` feature), and why it is locked.
+/// Print where a policy layer came from and why it is locked, when the daemon
+/// reports it (builds with the `fixed-policy` feature).
 fn print_policy_source(status: &serde_json::Value, layer: &str) {
-    let source = status[format!("{layer}_policy_source")].as_str();
-    if let Some(source) = source.filter(|source| *source != "environment") {
+    if let Some(source) = status[format!("{layer}_policy_source")].as_str() {
         match status[format!("{layer}_policy_locked_reason")].as_str() {
             Some(reason) => println!("  {layer} policy source: {source} ({reason})"),
             None => println!("  {layer} policy source: {source}"),
