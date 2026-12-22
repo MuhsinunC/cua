@@ -779,7 +779,7 @@ impl Drop for SetupTab {
 /// element that is gone, or has no such action, certainly received nothing; a
 /// timeout, for one, says nothing about delivery.
 fn press_may_have_landed(result: AXError) -> bool {
-    !matches!(result, kAXErrorInvalidUIElement | kAXErrorActionUnsupported)
+    result != kAXErrorInvalidUIElement && result != kAXErrorActionUnsupported
 }
 
 /// A refusal after the New Tab press with no tab proven to be setup's own, so
