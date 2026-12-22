@@ -18,11 +18,14 @@ use cua_driver_core::security_prompt::PromptInput;
 
 use crate::ax::bindings::{
     copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
-    kAXErrorSuccess, perform_action, set_bool_attr_true, set_string_attr, AXUIElementRef,
+    focused_window_id_of_pid, kAXErrorActionUnsupported, kAXErrorInvalidUIElement, kAXErrorSuccess,
+    perform_action, set_bool_attr_true, set_string_attr, AXError, AXUIElementRef,
 };
 use crate::ax::tree::{
-    walk_native_chrome_bounded, walk_tree, AXNode, TreeWalkResult, DEFAULT_MAX_ELEMENTS,
+    walk_native_chrome_bounded, walk_tree, with_menus_collapsed, AXNode, TreeWalkResult,
+    DEFAULT_MAX_ELEMENTS,
 };
+use crate::ax::WindowScope;
 
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
@@ -160,12 +163,26 @@ fn omnibox_reads_setup_url(nodes: &[AXNode], descriptor: &BrowserSetupDescriptor
     })
 }
 
+/// Walk the window's own controls only: no page content and no closed menus,
+/// which can use up the element budget before the tab strip is reached.
+fn walk_window_controls(pid: i32, window_id: u32) -> TreeWalkResult {
+    with_menus_collapsed(true, || {
+        walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS)
+    })
+}
+
+/// Whether the walk covered the whole window. A cut-off walk never proves that
+/// a control is missing.
+fn walk_is_complete(tree: &TreeWalkResult) -> bool {
+    !tree.truncated && !tree.depth_truncated && tree.window_scope == Some(WindowScope::Matched)
+}
+
 fn initial_setup_tree(
     pid: i32,
     window_id: u32,
     descriptor: &BrowserSetupDescriptor,
 ) -> TreeWalkResult {
-    let native = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+    let native = walk_window_controls(pid, window_id);
     if !omnibox_reads_setup_url(&native.nodes, descriptor) {
         return native;
     }
@@ -422,19 +439,35 @@ fn is_same_element(left: usize, right: usize) -> bool {
     unsafe { CFEqual(left as CFTypeRef, right as CFTypeRef) != 0 }
 }
 
-fn select_new_tab_close_button(
+/// What one walk after the New Tab press shows.
+#[derive(Debug, PartialEq, Eq)]
+enum NewTab {
+    /// No tab that was not there before the press.
+    Missing,
+    /// One new tab, in a walk that was cut off: another one may be missing.
+    CutOff,
+    /// Exactly one new tab, with its distinct Close buttons. An empty list
+    /// means the browser has not exposed the button (yet).
+    One {
+        tab: usize,
+        close_buttons: Vec<usize>,
+    },
+    Several,
+}
+
+fn find_new_tab(
     before: &[AXNode],
-    after: &[AXNode],
+    after: &TreeWalkResult,
     same_element: impl Fn(usize, usize) -> bool,
     descriptor: &BrowserSetupDescriptor,
-) -> Result<Option<usize>, BrowserRefusal> {
+) -> NewTab {
     let prior_tabs = before
         .iter()
         .filter(|node| node.role == "AXRadioButton" && node.element_index.is_some())
         .map(|node| node.element_ptr)
         .collect::<Vec<_>>();
     let new_tabs = distinct_elements(
-        after.iter().enumerate().filter(|(_, node)| {
+        after.nodes.iter().enumerate().filter(|(_, node)| {
             node.role == "AXRadioButton"
                 && node.element_index.is_some()
                 && !prior_tabs
@@ -443,27 +476,33 @@ fn select_new_tab_close_button(
         }),
         &same_element,
     );
-    let (tab_index, tab) = match new_tabs.as_slice() {
-        [(index, tab)] => (*index, *tab),
-        [] => return Ok(None),
-        _ => {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!(
-                    "{} exposed multiple new tab candidates",
-                    descriptor.product_name
-                ),
-            ))
-        }
-    };
-    let end = after
+    match new_tabs.as_slice() {
+        [] => NewTab::Missing,
+        [_] if !walk_is_complete(after) => NewTab::CutOff,
+        [(index, tab)] => NewTab::One {
+            tab: tab.element_ptr,
+            close_buttons: tab_close_buttons(&after.nodes, *index, same_element, descriptor),
+        },
+        _ => NewTab::Several,
+    }
+}
+
+/// The distinct Close buttons inside the tab at `tab_index`.
+fn tab_close_buttons(
+    nodes: &[AXNode],
+    tab_index: usize,
+    same_element: impl Fn(usize, usize) -> bool,
+    descriptor: &BrowserSetupDescriptor,
+) -> Vec<usize> {
+    let depth = nodes[tab_index].depth;
+    let end = nodes
         .iter()
         .enumerate()
         .skip(tab_index + 1)
-        .find(|(_, node)| node.depth <= tab.depth)
-        .map_or(after.len(), |(index, _)| index);
-    let close_buttons = distinct_elements(
-        after[tab_index + 1..end]
+        .find(|(_, node)| node.depth <= depth)
+        .map_or(nodes.len(), |(index, _)| index);
+    distinct_elements(
+        nodes[tab_index + 1..end]
             .iter()
             .enumerate()
             .filter(|(_, node)| {
@@ -475,36 +514,286 @@ fn select_new_tab_close_button(
                     && has_action(node, "AXPress")
             }),
         same_element,
+    )
+    .into_iter()
+    .map(|(_, node)| node.element_ptr)
+    .collect()
+}
+
+/// Whether a native tab reports itself selected: AXSelected, or the radio
+/// button's own value where that attribute is missing.
+fn tab_is_selected(node: &AXNode) -> bool {
+    node.selected
+        .unwrap_or_else(|| node.value_state.as_deref() == Some("1"))
+}
+
+/// The window's selected tab, when it is `tab` and no other tab is selected.
+fn only_selected_tab(
+    nodes: &[AXNode],
+    tab: usize,
+    same_element: impl Fn(usize, usize) -> bool,
+) -> Option<&AXNode> {
+    let selected = distinct_elements(
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.role == "AXRadioButton" && tab_is_selected(node)),
+        &same_element,
     );
-    match close_buttons.as_slice() {
-        [(_, node)] => Ok(Some(node.element_ptr)),
-        [] => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "the newly created {} tab has no exact Close button",
-                descriptor.product_name
-            ),
-        )),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "the newly created {} tab has multiple Close buttons",
-                descriptor.product_name
-            ),
-        )),
+    match selected.as_slice() {
+        [(_, node)] if node.element_index.is_some() && same_element(node.element_ptr, tab) => {
+            Some(*node)
+        }
+        _ => None,
     }
 }
 
-fn new_tab_close_button(
-    before: &[AXNode],
-    after: &[AXNode],
+/// Whether `tab` is the only selected tab and still shows what setup put
+/// there: the setup page, or the blank new tab when setup stopped before the
+/// page loaded. A blank tab's address field is empty or holds as much of the
+/// setup URL as setup had typed.
+fn tab_shows_setup(
+    nodes: &[AXNode],
+    tab: usize,
+    same_element: impl Fn(usize, usize) -> bool,
     descriptor: &BrowserSetupDescriptor,
-) -> Result<Option<usize>, BrowserRefusal> {
-    let element = select_new_tab_close_button(before, after, is_same_element, descriptor)?;
-    if let Some(element) = element {
-        unsafe { CFRetain(element as CFTypeRef) };
+) -> bool {
+    let Some(tab) = only_selected_tab(nodes, tab, &same_element) else {
+        return false;
+    };
+    let omniboxes = distinct_elements(
+        nodes.iter().enumerate().filter(|(_, node)| {
+            node.role == "AXTextField" && field_equals(node, "Address and search bar")
+        }),
+        same_element,
+    );
+    let [(_, omnibox)] = omniboxes.as_slice() else {
+        return false;
+    };
+    let address = omnibox.value.as_deref().unwrap_or_default().trim();
+    let setup_page = address.eq_ignore_ascii_case(descriptor.setup_url)
+        && descriptor
+            .page_titles
+            .iter()
+            .any(|title| tab_name_matches_title(tab, title));
+    let blank_tab = tab_name_matches_title(tab, "New Tab")
+        && descriptor
+            .setup_url
+            .get(..address.len())
+            .is_some_and(|typed| typed.eq_ignore_ascii_case(address));
+    setup_page || blank_tab
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CloseStep {
+    /// Nothing is proven (yet), or a close is still taking effect.
+    Wait,
+    PressButton(usize),
+    SendShortcut,
+    Closed,
+}
+
+/// The next step towards closing `tab`, from one fresh walk.
+fn next_close_step(
+    tree: &TreeWalkResult,
+    tab: usize,
+    close_sent: bool,
+    same_element: impl Fn(usize, usize) -> bool,
+    descriptor: &BrowserSetupDescriptor,
+) -> CloseStep {
+    if !walk_is_complete(tree) {
+        return CloseStep::Wait;
     }
-    Ok(element)
+    let index = tree.nodes.iter().position(|node| {
+        node.role == "AXRadioButton"
+            && node.element_index.is_some()
+            && same_element(node.element_ptr, tab)
+    });
+    match index {
+        None if close_sent => CloseStep::Closed,
+        Some(index) if !close_sent => {
+            match tab_close_buttons(&tree.nodes, index, &same_element, descriptor).as_slice() {
+                [button] => CloseStep::PressButton(*button),
+                _ if tab_shows_setup(&tree.nodes, tab, &same_element, descriptor) => {
+                    CloseStep::SendShortcut
+                }
+                _ => CloseStep::Wait,
+            }
+        }
+        _ => CloseStep::Wait,
+    }
+}
+
+/// How long closing the setup tab may wait for a proof, or for a sent close to
+/// take effect. It re-walks the window because the proof is the whole tab
+/// strip, and this blocking thread has no run loop for an AXObserver.
+const SETUP_TAB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The tab setup opened. Its accessibility element is its identity: it did not
+/// exist before the New Tab press.
+struct SetupTab {
+    pid: i32,
+    window_id: u32,
+    element: usize,
+    close_button: Option<usize>,
+    /// A close went out, or may have. Never send another: a late first one
+    /// would leave the second to close the next tab.
+    close_sent: bool,
+}
+
+impl SetupTab {
+    /// Retains both elements until drop.
+    fn new(pid: i32, window_id: u32, element: usize, close_button: Option<usize>) -> Self {
+        for element in [Some(element), close_button].into_iter().flatten() {
+            unsafe { CFRetain(element as CFTypeRef) };
+        }
+        Self {
+            pid,
+            window_id,
+            element,
+            close_button,
+            close_sent: false,
+        }
+    }
+
+    /// Close the tab by the first proof that holds: its own Close button, or
+    /// Command-W while it is provably the window's selected tab. Returns
+    /// whether it was closed; without a proof nothing is sent.
+    ///
+    /// DevTools is not used: the existing-profile method policy has no
+    /// `Target.closeTarget`, a connection of setup's own could raise another
+    /// consent prompt, and the endpoint is gone after the switch is turned off.
+    fn close(&mut self, descriptor: &BrowserSetupDescriptor) -> bool {
+        if let Some(button) = self.close_button.take() {
+            let pressed = self.press_close_button(button);
+            unsafe { CFRelease(button as CFTypeRef) };
+            if pressed {
+                return true;
+            }
+        }
+        let deadline = Instant::now() + SETUP_TAB_CLOSE_TIMEOUT;
+        // Trying the shortcut moves the browser's key window, so only once.
+        let mut shortcut_tried = false;
+        loop {
+            let tree = walk_window_controls(self.pid, self.window_id);
+            let step = self.next_step(&tree, descriptor);
+            let closed = match step {
+                CloseStep::PressButton(button) => self.press_close_button(button),
+                CloseStep::Closed => true,
+                CloseStep::SendShortcut | CloseStep::Wait => false,
+            };
+            release_actionable_nodes(&tree.nodes);
+            if closed {
+                return true;
+            }
+            if step == CloseStep::SendShortcut && !shortcut_tried {
+                shortcut_tried = true;
+                if self.close_by_shortcut(descriptor) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn next_step(&self, tree: &TreeWalkResult, descriptor: &BrowserSetupDescriptor) -> CloseStep {
+        next_close_step(
+            tree,
+            self.element,
+            self.close_sent,
+            is_same_element,
+            descriptor,
+        )
+    }
+
+    fn press_close_button(&mut self, button: usize) -> bool {
+        let result = unsafe { perform_action(button as AXUIElementRef, "AXPress") };
+        self.close_sent = press_may_have_landed(result);
+        result == kAXErrorSuccess
+    }
+
+    /// Command-W for the approved window only. Returns whether the tab closed.
+    fn close_by_shortcut(&mut self, descriptor: &BrowserSetupDescriptor) -> bool {
+        let (pid, window_id) = (self.pid, self.window_id);
+        if super::platform::guarded_attach_active() {
+            with_background_key_window(pid, window_id, || self.send_shortcut(descriptor))
+        } else {
+            self.send_shortcut(descriptor)
+        }
+    }
+
+    /// Make the approved window the browser's key window, take the proof again
+    /// from a fresh walk, then send the keys. The window stays key until the
+    /// tab is gone, so a late key event cannot reach another window.
+    fn send_shortcut(&mut self, descriptor: &BrowserSetupDescriptor) -> bool {
+        let (pid, window_id) = (self.pid, self.window_id);
+        let Ok(_key_window) = crate::input::skylight::enter_exact_window_key(pid, window_id) else {
+            return false;
+        };
+        let step = self.fresh_step(descriptor);
+        // One direct read after the walk: the user may have switched tabs in it.
+        let deselected = unsafe { copy_binary_attr(self.element as AXUIElementRef, "AXSelected") }
+            == Some(false);
+        let key_window = focused_window_id_of_pid(pid).map(|window| window.own);
+        if step != CloseStep::SendShortcut || deselected || key_window != Some(window_id) {
+            return false;
+        }
+        self.close_sent = true;
+        // On an error the key-down may still have gone out, so wait either way.
+        let _ = crate::input::keyboard::press_key(pid, "w", &["cmd"]);
+        let deadline = Instant::now() + SETUP_TAB_CLOSE_TIMEOUT;
+        loop {
+            let closed = self.fresh_step(descriptor) == CloseStep::Closed;
+            if closed || Instant::now() >= deadline {
+                return closed;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The next step from a new walk. A button it names is already released:
+    /// only `close` presses one.
+    fn fresh_step(&self, descriptor: &BrowserSetupDescriptor) -> CloseStep {
+        let tree = walk_window_controls(self.pid, self.window_id);
+        let step = self.next_step(&tree, descriptor);
+        release_actionable_nodes(&tree.nodes);
+        step
+    }
+}
+
+impl Drop for SetupTab {
+    fn drop(&mut self) {
+        for element in [Some(self.element), self.close_button]
+            .into_iter()
+            .flatten()
+        {
+            unsafe { CFRelease(element as CFTypeRef) };
+        }
+    }
+}
+
+/// Whether an AXPress with this result may have reached the control. Only an
+/// element that is gone, or has no such action, certainly received nothing; a
+/// timeout, for one, says nothing about delivery.
+fn press_may_have_landed(result: AXError) -> bool {
+    !matches!(result, kAXErrorInvalidUIElement | kAXErrorActionUnsupported)
+}
+
+/// A refusal after the New Tab press with no tab proven to be setup's own, so
+/// none is closed. `opened` is `true`, or `"unknown"` when no new tab was seen.
+fn unclosed_new_tab_refusal(message: String, opened: serde_json::Value) -> BrowserRefusal {
+    BrowserRefusal::new(BrowserRefusalCode::BrowserWrongTargetRefused, message).with_detail(
+        serde_json::json!({
+            "setup_side_effects": {
+                "opened_setup_page": opened,
+                "closed_setup_page": false,
+                "enabled_remote_debugging": false,
+            }
+        }),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1114,7 +1403,8 @@ fn checkbox_state(value: Option<bool>) -> Result<CheckboxState, BrowserRefusal> 
 
 pub struct SetupUiHandle {
     descriptor: &'static BrowserSetupDescriptor,
-    close_button: Option<usize>,
+    /// `None` when the approved window already displayed the setup page.
+    setup_tab: Option<SetupTab>,
     enable_attempted: bool,
     trusted_checkbox_fallback_attempted: bool,
     pixel_checkbox_attempts: u8,
@@ -1276,13 +1566,16 @@ impl SetupUiHandle {
     pub fn abort(mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging =
             self.enabled_remote_debugging || self.remote_debugging_mutation_possible;
-        let restored_remote_debugging = self.rollback_remote_debugging(pid, window_id);
+        let restored_remote_debugging =
+            with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id));
         let used_bounded_pixel_fallback = self.used_bounded_pixel_fallback;
         let opened_setup_page = self.opened_setup_page;
         let focused_setup_address_field = self.focused_setup_address_field;
         let foregrounded_window = self.foregrounded_window;
         let injected_global_input = self.injected_global_input;
-        let closed_setup_page = self.close().unwrap_or(false);
+        // The page holds the checkbox, so it closes only after the rollback.
+        let closed_setup_page = self.close_setup_tab().unwrap_or(false);
+        self.setup_tab = None;
         let mut error = error;
         let cause = error.detail.take();
         error.with_detail(serde_json::json!({
@@ -1305,13 +1598,12 @@ impl SetupUiHandle {
         pid: i32,
         window_id: u32,
     ) -> Result<Option<bool>, BrowserRefusal> {
-        let Some(element) = self.close_button.take() else {
-            return Ok(None);
-        };
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
-        if result == kAXErrorSuccess {
-            return Ok(Some(true));
+        match self.close_setup_tab() {
+            Some(false) => {}
+            closed => {
+                self.setup_tab = None;
+                return Ok(closed);
+            }
         }
         let product_name = self.descriptor.product_name;
         Err(self.abort(
@@ -1320,8 +1612,7 @@ impl SetupUiHandle {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 format!(
-                    "{}'s exact temporary-tab Close action became stale before AXPress",
-                    product_name
+                    "{product_name}'s temporary setup tab could not be closed by an exact proof"
                 ),
             ),
         ))
@@ -1329,19 +1620,18 @@ impl SetupUiHandle {
 
     /// Close the temporary setup tab. `None` means the approved window was
     /// already displaying the exact setup page and no tab was opened.
-    pub fn close(mut self) -> Option<bool> {
-        let element = self.close_button.take()?;
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
-        Some(result == kAXErrorSuccess)
+    fn close_setup_tab(&mut self) -> Option<bool> {
+        Some(self.setup_tab.as_mut()?.close(self.descriptor))
     }
 }
 
 impl Drop for SetupUiHandle {
+    /// Backstop for a handle that was neither committed nor aborted.
     fn drop(&mut self) {
-        if let Some(element) = self.close_button.take() {
-            let _ = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-            unsafe { CFRelease(element as CFTypeRef) };
+        if let Some((pid, window_id)) = self.setup_tab.as_ref().map(|tab| (tab.pid, tab.window_id))
+        {
+            with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id));
+            self.close_setup_tab();
         }
     }
 }
@@ -1408,7 +1698,7 @@ fn set_remote_debugging(
     let mut handle = match initial_checkbox {
         Ok(Some(_)) => SetupUiHandle {
             descriptor,
-            close_button: None,
+            setup_tab: None,
             enable_attempted: false,
             trusted_checkbox_fallback_attempted: false,
             pixel_checkbox_attempts: 0,
@@ -1443,58 +1733,71 @@ fn set_remote_debugging(
             };
             if pressed != kAXErrorSuccess {
                 release_actionable_nodes(&initial.nodes);
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                return Err(unclosed_new_tab_refusal(
                     format!(
                         "{}'s exact New Tab action became stale before AXPress",
                         descriptor.product_name
                     ),
+                    if press_may_have_landed(pressed) {
+                        "unknown".into()
+                    } else {
+                        false.into()
+                    },
                 ));
             }
             let deadline = Instant::now() + Duration::from_secs(2);
-            let (created, close_button) = loop {
-                let created = walk_tree(pid, Some(window_id), None);
-                match new_tab_close_button(&initial.nodes, &created.nodes, descriptor) {
-                    Ok(Some(element)) => break (created, element),
-                    Ok(None) if Instant::now() < deadline => {
-                        release_actionable_nodes(&created.nodes);
-                        std::thread::sleep(Duration::from_millis(100));
+            // The tab can be exposed before its Close button or its selection,
+            // and a walk can be cut off, so all of these keep waiting.
+            let (created, new_tab) = loop {
+                let created = walk_window_controls(pid, window_id);
+                let new_tab = find_new_tab(&initial.nodes, &created, is_same_element, descriptor);
+                let settled = match &new_tab {
+                    NewTab::Missing | NewTab::CutOff => false,
+                    NewTab::One { tab, close_buttons } => {
+                        !close_buttons.is_empty()
+                            && only_selected_tab(&created.nodes, *tab, is_same_element).is_some()
                     }
-                    Ok(None) => {
-                        release_actionable_nodes(&initial.nodes);
-                        release_actionable_nodes(&created.nodes);
-                        return Err(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
-                            format!(
-                                "{} did not expose exactly one newly created tab",
-                                descriptor.product_name
-                            ),
-                        )
-                        .with_detail(serde_json::json!({
-                            "setup_side_effects": {
-                                "opened_setup_page": "unknown",
-                                "closed_setup_page": false,
-                                "enabled_remote_debugging": false,
-                            }
-                        })));
-                    }
-                    Err(error) => {
-                        release_actionable_nodes(&initial.nodes);
-                        release_actionable_nodes(&created.nodes);
-                        return Err(error.with_detail(serde_json::json!({
-                            "setup_side_effects": {
-                                "opened_setup_page": "unknown",
-                                "closed_setup_page": false,
-                                "enabled_remote_debugging": false,
-                            }
-                        })));
-                    }
+                    NewTab::Several => true,
+                };
+                if settled || Instant::now() >= deadline {
+                    break (created, new_tab);
                 }
+                release_actionable_nodes(&created.nodes);
+                std::thread::sleep(Duration::from_millis(100));
             };
             release_actionable_nodes(&initial.nodes);
+            let unproven = |problem: &str, opened: serde_json::Value| {
+                release_actionable_nodes(&created.nodes);
+                Err(unclosed_new_tab_refusal(
+                    format!("{} {problem}", descriptor.product_name),
+                    opened,
+                ))
+            };
+            let (tab, close_buttons) = match new_tab {
+                NewTab::One { tab, close_buttons } => (tab, close_buttons),
+                NewTab::Missing => {
+                    return unproven(
+                        "did not expose exactly one newly created tab",
+                        "unknown".into(),
+                    )
+                }
+                NewTab::CutOff => {
+                    return unproven(
+                        "exposed a new tab only in a cut-off accessibility walk",
+                        true.into(),
+                    )
+                }
+                NewTab::Several => {
+                    return unproven("exposed multiple new tab candidates", true.into())
+                }
+            };
+            let close_button = match close_buttons.as_slice() {
+                [button] => Some(*button),
+                _ => None,
+            };
             let mut handle = SetupUiHandle {
                 descriptor,
-                close_button: Some(close_button),
+                setup_tab: Some(SetupTab::new(pid, window_id, tab, close_button)),
                 enable_attempted: false,
                 trusted_checkbox_fallback_attempted: false,
                 pixel_checkbox_attempts: 0,
@@ -1509,6 +1812,35 @@ fn set_remote_debugging(
                 foregrounded_window: false,
                 injected_global_input: false,
             };
+            if close_buttons.len() > 1 {
+                release_actionable_nodes(&created.nodes);
+                return Err(handle.abort(
+                    pid,
+                    window_id,
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        format!(
+                            "the newly created {} tab has multiple Close buttons",
+                            descriptor.product_name
+                        ),
+                    ),
+                ));
+            }
+            // The address field setup is about to use belongs to the selected tab.
+            if only_selected_tab(&created.nodes, tab, is_same_element).is_none() {
+                release_actionable_nodes(&created.nodes);
+                return Err(handle.abort(
+                    pid,
+                    window_id,
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        format!(
+                            "the newly created {} tab is not the only selected tab",
+                            descriptor.product_name
+                        ),
+                    ),
+                ));
+            }
             let omnibox = unique_omnibox(&created.nodes, descriptor);
             let omnibox = match omnibox {
                 Ok(element) => element,
@@ -2015,7 +2347,9 @@ pub fn enable(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    set_remote_debugging(pid, window_id, descriptor, true)
+    with_menus_collapsed(true, || {
+        set_remote_debugging(pid, window_id, descriptor, true)
+    })
 }
 
 pub fn disable(
@@ -2023,8 +2357,11 @@ pub fn disable(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<bool, BrowserRefusal> {
-    let handle = set_remote_debugging(pid, window_id, descriptor, false)?;
-    Ok(handle.close().unwrap_or(false))
+    let handle = with_menus_collapsed(true, || {
+        set_remote_debugging(pid, window_id, descriptor, false)
+    })?;
+    // Unticking is confirmed by now, so the page can go.
+    Ok(handle.close_for_success(pid, window_id)?.unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -2856,47 +3193,100 @@ mod tests {
         );
     }
 
+    fn new_tab(before: &[AXNode], after: Vec<AXNode>) -> NewTab {
+        find_new_tab(before, &tree(after), |l, r| l == r, chrome())
+    }
+
     #[test]
     fn new_tab_cleanup_selects_only_the_new_tabs_close_control() {
         let before = vec![
             tree_node("AXRadioButton", Some("Original"), 10, 1),
             tree_node("AXButton", Some("Close"), 11, 2),
         ];
-        let after = vec![
+        let mut after = before.clone();
+        after.push(tree_node("AXRadioButton", Some("New Tab"), 20, 1));
+        after.push(tree_node("AXButton", Some("Close"), 21, 2));
+        assert_eq!(
+            new_tab(&before, after),
+            NewTab::One {
+                tab: 20,
+                close_buttons: vec![21]
+            }
+        );
+    }
+
+    #[test]
+    fn new_tab_cleanup_keeps_a_tab_whose_close_control_is_missing() {
+        // The other tab's Close button must not stand in for the missing one.
+        let before = vec![
             tree_node("AXRadioButton", Some("Original"), 10, 1),
             tree_node("AXButton", Some("Close"), 11, 2),
-            tree_node("AXRadioButton", Some("New Tab"), 20, 1),
-            tree_node("AXButton", Some("Close"), 21, 2),
         ];
+        assert_eq!(new_tab(&before, before.clone()), NewTab::Missing);
+        let mut after = before.clone();
+        after.insert(0, tree_node("AXRadioButton", Some("New Tab"), 20, 1));
         assert_eq!(
-            select_new_tab_close_button(&before, &after, |left, right| left == right, chrome(),)
-                .unwrap(),
-            Some(21)
+            new_tab(&before, after),
+            NewTab::One {
+                tab: 20,
+                close_buttons: vec![]
+            }
         );
+    }
+
+    #[test]
+    fn new_tab_cleanup_proves_nothing_from_a_cut_off_walk() {
+        let cut_offs: [fn(&mut TreeWalkResult); 3] = [
+            |tree| tree.truncated = true,
+            |tree| tree.depth_truncated = true,
+            |tree| tree.window_scope = None,
+        ];
+        for cut_off in cut_offs {
+            let mut after = tree(vec![
+                tree_node("AXRadioButton", Some("New Tab"), 20, 1),
+                tree_node("AXButton", Some("Close"), 21, 2),
+            ]);
+            cut_off(&mut after);
+            assert_eq!(
+                find_new_tab(&[], &after, |l, r| l == r, chrome()),
+                NewTab::CutOff
+            );
+            for close_sent in [false, true] {
+                assert_eq!(
+                    next_close_step(&after, 20, close_sent, |l, r| l == r, chrome()),
+                    CloseStep::Wait
+                );
+                assert_eq!(
+                    next_close_step(&after, 99, close_sent, |l, r| l == r, chrome()),
+                    CloseStep::Wait
+                );
+            }
+        }
     }
 
     #[test]
     fn new_tab_cleanup_refuses_multiple_new_tabs() {
         let before = vec![tree_node("AXRadioButton", Some("Original"), 10, 1)];
-        let after = vec![
+        let mut after = tree(vec![
             tree_node("AXRadioButton", Some("Original"), 10, 1),
             tree_node("AXRadioButton", Some("New Tab"), 20, 1),
             tree_node("AXButton", Some("Close"), 21, 2),
             tree_node("AXRadioButton", Some("New Tab"), 30, 1),
             tree_node("AXButton", Some("Close"), 31, 2),
-        ];
-        assert_eq!(
-            select_new_tab_close_button(&before, &after, |left, right| left == right, chrome(),)
-                .unwrap_err()
-                .code,
-            BrowserRefusalCode::BrowserWrongTargetRefused
-        );
+        ]);
+        for truncated in [false, true] {
+            after.truncated = truncated;
+            assert_eq!(
+                find_new_tab(&before, &after, |l, r| l == r, chrome()),
+                NewTab::Several
+            );
+        }
     }
 
     #[test]
     fn new_tab_cleanup_collapses_repeated_tab_and_close_identities() {
         let before = vec![tree_node("AXRadioButton", Some("Original"), 10, 1)];
-        let after = vec![
+        let after = tree(vec![
             tree_node("AXRadioButton", Some("Original"), 110, 1),
             tree_node("AXRadioButton", Some("New Tab"), 20, 1),
             tree_node("AXButton", Some("Close"), 21, 2),
@@ -2907,29 +3297,137 @@ mod tests {
             tree_node("AXButton", Some("Close"), 321, 2),
             tree_node("AXRadioButton", Some("New Tab"), 320, 1),
             tree_node("AXButton", Some("Close"), 421, 2),
-        ];
+        ]);
         assert_eq!(
-            select_new_tab_close_button(
+            find_new_tab(
                 &before,
                 &after,
                 |left, right| left % 100 == right % 100,
                 chrome(),
-            )
-            .unwrap(),
-            Some(21)
+            ),
+            NewTab::One {
+                tab: 20,
+                close_buttons: vec![21]
+            }
         );
     }
 
     #[test]
-    fn new_tab_cleanup_refuses_distinct_close_identities() {
+    fn new_tab_cleanup_reports_distinct_close_identities() {
         let after = vec![
             tree_node("AXRadioButton", Some("New Tab"), 20, 1),
             tree_node("AXButton", Some("Close"), 21, 2),
             tree_node("AXButton", Some("Close"), 22, 2),
         ];
-        let error = select_new_tab_close_button(&[], &after, |l, r| l == r, chrome()).unwrap_err();
-        assert_eq!(error.code, BrowserRefusalCode::BrowserWrongTargetRefused);
-        assert!(error.message.contains("multiple Close buttons"));
+        assert_eq!(
+            new_tab(&[], after),
+            NewTab::One {
+                tab: 20,
+                close_buttons: vec![21, 22]
+            }
+        );
+    }
+
+    /// A user tab (10) and setup's tab (20) with no Close button, plus the
+    /// address field.
+    fn setup_window(setup_tab: &str, address: Option<&str>) -> TreeWalkResult {
+        let mut user = tree_node("AXRadioButton", Some("Original"), 10, 1);
+        user.selected = Some(false);
+        let mut setup = tree_node("AXRadioButton", Some(setup_tab), 20, 1);
+        setup.selected = Some(true);
+        let mut omnibox = tree_node("AXTextField", Some("Address and search bar"), 30, 1);
+        omnibox.value = address.map(str::to_owned);
+        tree(vec![user, setup, omnibox])
+    }
+
+    fn close_step(tree: &TreeWalkResult, close_sent: bool) -> CloseStep {
+        next_close_step(tree, 20, close_sent, |l, r| l == r, chrome())
+    }
+
+    #[test]
+    fn setup_tab_close_prefers_its_own_close_button() {
+        let mut window = setup_window(chrome().page_titles[0], Some(chrome().setup_url));
+        window
+            .nodes
+            .insert(1, tree_node("AXButton", Some("Close"), 11, 2));
+        assert_eq!(close_step(&window, false), CloseStep::SendShortcut);
+        window
+            .nodes
+            .insert(3, tree_node("AXButton", Some("Close"), 21, 2));
+        assert_eq!(close_step(&window, false), CloseStep::PressButton(21));
+        // The button is exact whichever tab is selected.
+        window.nodes[0].selected = Some(true);
+        window.nodes[2].selected = Some(false);
+        assert_eq!(close_step(&window, false), CloseStep::PressButton(21));
+    }
+
+    #[test]
+    fn setup_tab_shortcut_requires_the_setup_page_or_a_blank_tab() {
+        let url = chrome().setup_url;
+        let title = chrome().page_titles[0];
+        for (tab, address) in [
+            (title, Some(url)),
+            ("New Tab", None),
+            ("New Tab", Some(url)),
+            ("New Tab", Some("chrome://insp")),
+        ] {
+            assert_eq!(
+                close_step(&setup_window(tab, address), false),
+                CloseStep::SendShortcut,
+                "{tab:?} at {address:?}"
+            );
+        }
+        for (tab, address) in [
+            (title, None),
+            (title, Some("https://example.test/")),
+            ("New Tab", Some("https://example.test/")),
+            ("Example", Some(url)),
+            ("Example", None),
+        ] {
+            assert_eq!(
+                close_step(&setup_window(tab, address), false),
+                CloseStep::Wait,
+                "{tab:?} at {address:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_tab_shortcut_requires_the_only_selected_tab() {
+        for (user, setup) in [
+            (Some(true), Some(false)),
+            (Some(true), Some(true)),
+            (Some(false), None),
+        ] {
+            let mut window = setup_window("New Tab", None);
+            window.nodes[0].selected = user;
+            window.nodes[1].selected = setup;
+            assert_eq!(close_step(&window, false), CloseStep::Wait);
+        }
+        // A tab without AXSelected reports its selection as its value.
+        for (value, step) in [("1", CloseStep::SendShortcut), ("0", CloseStep::Wait)] {
+            let mut window = setup_window("New Tab", None);
+            window.nodes[1].selected = None;
+            window.nodes[1].value_state = Some(value.to_owned());
+            assert_eq!(close_step(&window, false), step);
+        }
+    }
+
+    #[test]
+    fn setup_tab_close_is_sent_once_and_proven_by_the_tabs_absence() {
+        let mut window = setup_window("New Tab", None);
+        assert_eq!(close_step(&window, true), CloseStep::Wait);
+        window.nodes.remove(1);
+        assert_eq!(close_step(&window, true), CloseStep::Closed);
+        // Gone without a close of ours: moved to another window, for one.
+        assert_eq!(close_step(&window, false), CloseStep::Wait);
+
+        assert!(press_may_have_landed(kAXErrorSuccess));
+        assert!(press_may_have_landed(
+            crate::ax::bindings::kAXErrorCannotComplete
+        ));
+        assert!(!press_may_have_landed(kAXErrorInvalidUIElement));
+        assert!(!press_may_have_landed(kAXErrorActionUnsupported));
     }
 
     #[test]

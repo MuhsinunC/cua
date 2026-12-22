@@ -890,8 +890,8 @@ pub(crate) const COLLAPSED_MENU_NOTE: &str =
     "(menus collapsed: run an item with invoke_menu path, or pass query to search menu items)";
 
 /// Run `walk` with the menu bar's closed menus collapsed (or not) on this
-/// thread. Only `get_window_state` collapses; every other walker keeps the
-/// full menu tree.
+/// thread. Only `get_window_state` and the browser setup collapse; every other
+/// walker keeps the full menu tree.
 pub fn with_menus_collapsed<T>(collapse: bool, walk: impl FnOnce() -> T) -> T {
     let previous = MENUS_COLLAPSED.with(|flag| flag.replace(collapse));
     let result = walk();
