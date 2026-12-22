@@ -164,6 +164,14 @@ jobs:
           cargo clippy --locked -p cua-driver -p platform-macos \
             --features cua-driver/fixed-policy-root-owned -- -D warnings
 
+      # The browser setup's selectors compile on macOS only, so the Linux job
+      # cannot run their tests.
+      - name: Lint and run the macOS browser setup tests
+        working-directory: libs/cua-driver/rust
+        run: |
+          cargo clippy --locked -p platform-macos --all-targets -- -D warnings
+          cargo test --locked -p platform-macos --lib -- browser::setup_ui::
+
       - name: Build arm64 and x86_64 with the ${{ env.FEATURE }} feature
         working-directory: libs/cua-driver/rust
         env:
