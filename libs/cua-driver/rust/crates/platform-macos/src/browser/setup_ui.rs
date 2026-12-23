@@ -571,7 +571,12 @@ fn tab_shows_setup(
     let [(_, omnibox)] = omniboxes.as_slice() else {
         return false;
     };
-    let address = omnibox.value.as_deref().unwrap_or_default().trim();
+    // The walker reports an empty field's hint text as its value.
+    let address = if omnibox.value == omnibox.placeholder {
+        ""
+    } else {
+        omnibox.value.as_deref().unwrap_or_default().trim()
+    };
     let setup_page = address.eq_ignore_ascii_case(descriptor.setup_url)
         && descriptor
             .page_titles
@@ -753,11 +758,13 @@ impl SetupTab {
             return false;
         };
         let step = self.fresh_step(descriptor);
-        // One direct read after the walk: the user may have switched tabs in it.
-        let deselected = unsafe { copy_binary_attr(self.element as AXUIElementRef, "AXSelected") }
-            == Some(false);
         let key_window = focused_window_id_of_pid(pid).map(|window| window.own);
-        if step != CloseStep::SendShortcut || deselected || key_window != Some(window_id) {
+        if step != CloseStep::SendShortcut || key_window != Some(window_id) {
+            return false;
+        }
+        // The last read before the keys: the user may have switched tabs, or
+        // closed this one, since the walk.
+        if !self.is_selected_now() {
             return false;
         }
         self.close_sent = true;
@@ -770,6 +777,16 @@ impl SetupTab {
                 return closed;
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `tab_is_selected`, read from the live element. A tab that cannot be read
+    /// is not proven selected.
+    fn is_selected_now(&self) -> bool {
+        let element = self.element as AXUIElementRef;
+        unsafe {
+            copy_binary_attr(element, "AXSelected").or_else(|| copy_binary_attr(element, "AXValue"))
+                == Some(true)
         }
     }
 
@@ -3436,6 +3453,11 @@ mod tests {
                 "{tab:?} at {address:?}"
             );
         }
+        let hint = "Search or type a URL";
+        let mut hinted = setup_window("New Tab", Some(hint));
+        assert_eq!(close_step(&hinted, false), CloseStep::Wait);
+        hinted.nodes[2].placeholder = Some(hint.to_owned());
+        assert_eq!(close_step(&hinted, false), CloseStep::SendShortcut);
         for (tab, address) in [
             (title, None),
             (title, Some("https://example.test/")),
