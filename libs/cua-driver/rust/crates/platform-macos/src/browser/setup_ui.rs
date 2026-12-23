@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -1443,8 +1443,8 @@ pub struct SetupUiHandle {
     descriptor: &'static BrowserSetupDescriptor,
     /// Committed or aborted: dropping the handle has nothing left to undo.
     settled: bool,
-    /// Held by a setup, not by a turn-off, until it is committed or undone.
-    turn: Option<SetupTurn>,
+    /// Held by a setup; a turn-off holds its own.
+    claim: Option<BrowserClaim>,
     /// `None` when the approved window already displayed the setup page.
     setup_tab: Option<SetupTab>,
     enable_attempted: bool,
@@ -1472,13 +1472,14 @@ impl SetupUiHandle {
         window_id: u32,
         descriptor: &'static BrowserSetupDescriptor,
         setup_tab: Option<SetupTab>,
+        claim: Option<BrowserClaim>,
     ) -> Self {
         Self {
             pid,
             window_id,
             descriptor,
             settled: false,
-            turn: None,
+            claim,
             opened_setup_page: setup_tab.is_some(),
             setup_tab,
             enable_attempted: false,
@@ -1637,7 +1638,9 @@ impl SetupUiHandle {
         }
     }
 
-    pub fn abort(mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
+    /// The handle keeps its claim on the browser until it is dropped, so a
+    /// caller with more to clean up keeps it until then.
+    pub fn abort(&mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging =
             self.enabled_remote_debugging || self.remote_debugging_mutation_possible;
         let restored_remote_debugging = with_menus_collapsed(true, || {
@@ -1730,13 +1733,10 @@ impl Drop for SetupUiHandle {
             self.window_id,
             self.descriptor,
             self.setup_tab.take(),
+            self.claim.take(),
         );
         // One attempt: dropping this one must not start another.
         abandoned.settled = true;
-        abandoned.turn = self.turn.take();
-        if let Some(turn) = &abandoned.turn {
-            turn.set_retained(false);
-        }
         abandoned.setup_navigation_committed = self.setup_navigation_committed;
         abandoned.pixel_checkbox = self.pixel_checkbox;
         abandoned.enabled_remote_debugging = self.enabled_remote_debugging;
@@ -1750,116 +1750,79 @@ impl Drop for SetupUiHandle {
     }
 }
 
-type PendingSetupKey = (i32, u32);
-
-/// The windows with a setup that is running, retained or being undone. The
-/// value is true while it is retained: proven to work and waiting for commit.
-fn setup_turns() -> &'static Mutex<HashMap<PendingSetupKey, bool>> {
-    static TURNS: OnceLock<Mutex<HashMap<PendingSetupKey, bool>>> = OnceLock::new();
-    TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+fn claimed_browsers() -> &'static Mutex<HashSet<i32>> {
+    static CLAIMED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
+    CLAIMED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// One setup's claim on its window, released on drop. It outlives a cancelled
-/// request, so a retry cannot start under the rollback of the first one.
-struct SetupTurn(PendingSetupKey);
+/// The claim on one browser process while its remote debugging is being changed.
+/// The switch, the endpoint and the consent prompt belong to the process, not to
+/// a window. A setup holds it until its last step is over, even when its request
+/// was cancelled. Released on drop.
+pub struct BrowserClaim(i32);
 
-impl SetupTurn {
-    fn take(pid: i32, window_id: u32) -> Result<Self, BrowserRefusal> {
-        let key = (pid, window_id);
-        match setup_turns().lock().unwrap().entry(key) {
-            Entry::Occupied(_) => Err(setup_in_progress()),
-            Entry::Vacant(slot) => {
-                slot.insert(false);
-                Ok(Self(key))
-            }
+impl BrowserClaim {
+    pub fn take(pid: i32) -> Result<Self, BrowserRefusal> {
+        if claimed_browsers().lock().unwrap().insert(pid) {
+            Ok(Self(pid))
+        } else {
+            Err(browser_claimed())
         }
     }
-
-    fn set_retained(&self, retained: bool) {
-        setup_turns().lock().unwrap().insert(self.0, retained);
-    }
 }
 
-impl Drop for SetupTurn {
+impl Drop for BrowserClaim {
     fn drop(&mut self) {
-        setup_turns().lock().unwrap().remove(&self.0);
+        claimed_browsers().lock().unwrap().remove(&self.0);
     }
 }
 
-fn setup_in_progress() -> BrowserRefusal {
+fn browser_claimed() -> BrowserRefusal {
     BrowserRefusal::new(
         BrowserRefusalCode::BrowserRouteUnavailable,
-        "another remote-debugging setup of this browser is still running or being undone; try again in a few seconds",
+        "another request is changing this browser's remote debugging; try again in a few seconds",
     )
 }
 
-/// Refuse while a setup in this browser is running or being undone: its
-/// endpoint can be up already and still go away.
-pub fn refuse_unsettled_setup(pid: i64) -> Result<(), BrowserRefusal> {
-    let unsettled = setup_turns()
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|((owner, _), retained)| i64::from(*owner) == pid && !*retained);
-    if unsettled {
-        Err(setup_in_progress())
+/// Refuse to attach to a claimed browser: its endpoint can be up already and
+/// still go away.
+pub fn refuse_claimed_browser(pid: i64) -> Result<(), BrowserRefusal> {
+    if i32::try_from(pid).is_ok_and(|pid| claimed_browsers().lock().unwrap().contains(&pid)) {
+        Err(browser_claimed())
     } else {
         Ok(())
     }
 }
+
+type PendingSetupKey = (i32, u32);
 
 fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
     static PENDING: OnceLock<Mutex<HashMap<PendingSetupKey, SetupUiHandle>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Keep `handle` until the setup is committed or aborted. Hands it back when
-/// another setup is already pending for the window: aborting it blocks, so that
-/// is the caller's to place.
-pub fn retain_pending(pid: i32, window_id: u32, handle: SetupUiHandle) -> Option<SetupUiHandle> {
-    match pending_setups().lock().unwrap().entry((pid, window_id)) {
-        Entry::Occupied(_) => Some(handle),
-        Entry::Vacant(slot) => {
-            if let Some(turn) = &handle.turn {
-                turn.set_retained(true);
-            }
-            slot.insert(handle);
-            None
-        }
-    }
+/// Keep `handle` until the setup is committed or undone. Its claim rules out
+/// another one for the same window.
+pub fn retain_pending(pid: i32, window_id: u32, handle: SetupUiHandle) {
+    pending_setups()
+        .lock()
+        .unwrap()
+        .insert((pid, window_id), handle);
+}
+
+/// Take the retained setup of this window. Whoever takes it finishes it.
+pub fn take_pending(pid: i32, window_id: u32) -> Option<SetupUiHandle> {
+    pending_setups().lock().unwrap().remove(&(pid, window_id))
 }
 
 pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> {
-    let handle = pending_setups()
-        .lock()
-        .unwrap()
-        .remove(&(pid, window_id))
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the exact pending browser setup cleanup handle is missing",
-            )
-        })?;
+    let handle = take_pending(pid, window_id).ok_or_else(|| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserBindingStale,
+            "the exact pending browser setup cleanup handle is missing",
+        )
+    })?;
     Ok(handle.close_for_success())
-}
-
-/// Take the retained setup of this window to undo it. The lock is released on
-/// return: undoing blocks for seconds.
-pub fn take_pending_to_undo(pid: i32, window_id: u32) -> Option<SetupUiHandle> {
-    let handle = pending_setups().lock().unwrap().remove(&(pid, window_id))?;
-    if let Some(turn) = &handle.turn {
-        turn.set_retained(false);
-    }
-    Some(handle)
-}
-
-pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
-    match take_pending_to_undo(pid, window_id) {
-        Some(handle) => handle.abort(pid, window_id, error),
-        None => error.with_detail(serde_json::json!({
-            "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
-        })),
-    }
 }
 
 fn set_remote_debugging(
@@ -1867,11 +1830,12 @@ fn set_remote_debugging(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
     desired_enabled: bool,
+    claim: Option<BrowserClaim>,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
     let initial = initial_setup_tree(pid, window_id, descriptor);
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
-        Ok(Some(_)) => SetupUiHandle::new(pid, window_id, descriptor, None),
+        Ok(Some(_)) => SetupUiHandle::new(pid, window_id, descriptor, None, claim),
         Ok(None) => {
             // Only a complete walk can tell the new tab from the others, so
             // refuse before there is a tab to leave behind.
@@ -1971,7 +1935,7 @@ fn set_remote_debugging(
                 _ => None,
             };
             let setup_tab = SetupTab::new(pid, window_id, tab, close_button);
-            let mut handle = SetupUiHandle::new(pid, window_id, descriptor, Some(setup_tab));
+            let mut handle = SetupUiHandle::new(pid, window_id, descriptor, Some(setup_tab), claim);
             if close_buttons.len() > 1 {
                 release_actionable_nodes(&created.nodes);
                 return Err(handle.abort(
@@ -2507,12 +2471,10 @@ pub fn enable(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    let turn = SetupTurn::take(pid, window_id)?;
-    let mut handle = with_menus_collapsed(true, || {
-        set_remote_debugging(pid, window_id, descriptor, true)
-    })?;
-    handle.turn = Some(turn);
-    Ok(handle)
+    let claim = BrowserClaim::take(pid)?;
+    with_menus_collapsed(true, || {
+        set_remote_debugging(pid, window_id, descriptor, true, Some(claim))
+    })
 }
 
 pub fn disable(
@@ -2521,7 +2483,7 @@ pub fn disable(
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<bool, BrowserRefusal> {
     let handle = with_menus_collapsed(true, || {
-        set_remote_debugging(pid, window_id, descriptor, false)
+        set_remote_debugging(pid, window_id, descriptor, false, None)
     })?;
     // Unticking is confirmed by now, so the page can go. A tab left open is not
     // an error: a retry would only open another one.
@@ -3626,20 +3588,16 @@ mod tests {
     }
 
     #[test]
-    fn a_window_takes_one_setup_at_a_time_until_it_is_undone() {
+    fn a_browser_is_claimed_once_until_the_claim_is_dropped() {
         // No real process has a negative pid.
         let pid = -4242;
-        let turn = SetupTurn::take(pid, 1).unwrap();
-        assert!(SetupTurn::take(pid, 1).is_err());
-        assert!(refuse_unsettled_setup(i64::from(pid)).is_err());
-        turn.set_retained(true);
-        assert!(SetupTurn::take(pid, 1).is_err());
-        assert!(refuse_unsettled_setup(i64::from(pid)).is_ok());
-        turn.set_retained(false);
-        assert!(refuse_unsettled_setup(i64::from(pid)).is_err());
-        drop(turn);
-        assert!(refuse_unsettled_setup(i64::from(pid)).is_ok());
-        assert!(SetupTurn::take(pid, 1).is_ok());
+        let claim = BrowserClaim::take(pid).unwrap();
+        assert!(BrowserClaim::take(pid).is_err());
+        assert!(refuse_claimed_browser(i64::from(pid)).is_err());
+        assert!(refuse_claimed_browser(i64::from(pid - 1)).is_ok());
+        drop(claim);
+        assert!(refuse_claimed_browser(i64::from(pid)).is_ok());
+        assert!(BrowserClaim::take(pid).is_ok());
     }
 
     #[test]

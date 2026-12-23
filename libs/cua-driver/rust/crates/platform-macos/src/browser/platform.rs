@@ -1121,7 +1121,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         &self,
         pid: i64,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        super::setup_ui::refuse_unsettled_setup(pid)?;
+        super::setup_ui::refuse_claimed_browser(pid)?;
         self.discover_endpoint(pid, true).await
     }
 
@@ -1205,7 +1205,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // Chrome's window key on purpose; the generic focus-steal lease would
         // re-activate the user's app in the middle of them and drop Chrome's
         // input. The guard reverts Chrome's own activations instead.
-        let handle = if GUARDED_ATTACHES.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        let mut handle = if GUARDED_ATTACHES.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             run_setup().await?
         } else {
             crate::focus_guard::with_focus_suppressed_now(
@@ -1298,24 +1298,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 }
             }
         };
-        // No await between retaining the handle and returning: the caller takes
-        // over its rollback from there.
-        let retained = match endpoint_result {
-            Ok(endpoint) => match super::setup_ui::retain_pending(pid, window_id, handle) {
-                None => Ok(endpoint),
-                Some(handle) => Err((
-                    handle,
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserBindingAmbiguous,
-                        "another approved browser setup is already pending for this exact window",
-                    ),
-                )),
-            },
-            Err(error) => Err((handle, error)),
-        };
-        let endpoint = match retained {
+        let endpoint = match endpoint_result {
             Ok(endpoint) => endpoint,
-            Err((handle, error)) => {
+            Err(error) => {
                 let error =
                     tokio::task::spawn_blocking(move || handle.abort(pid, window_id, error))
                         .await
@@ -1328,6 +1313,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 return Err(error);
             }
         };
+        // No await from here on: the caller takes over the rollback on return.
+        super::setup_ui::retain_pending(pid, window_id, handle);
 
         Ok(ExistingProfileSetupOutcome {
             opened_setup_page,
@@ -1392,6 +1379,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 "the approved browser window is outside the macOS window-id range",
             )
         })?;
+        // Keeps new setups and attaches out until the last dismissal. Never a
+        // reason to fail or wait: this can run on an async worker, and core also
+        // calls it before it undoes a failed setup that still holds the claim.
+        let _claim = super::setup_ui::BrowserClaim::take(pid).ok();
         // Turning remote debugging back off reopens Chrome's setup page,
         // which brings Chrome to the front; hand the front back afterwards.
         let previous_front = crate::apps::frontmost_pid().filter(|front| *front != pid);
@@ -1426,12 +1417,19 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         let Ok(window_id) = u32::try_from(request.window_id) else {
             return error;
         };
+        // Taken before the first await: a cancelled request then leaves nothing
+        // for `abandon_existing_profile_setup` to undo a second time.
+        let Some(mut handle) = super::setup_ui::take_pending(pid, window_id) else {
+            return error.with_detail(serde_json::json!({
+                "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
+            }));
+        };
         tokio::task::spawn_blocking(move || {
             run_failed_prepare_consent_cleanup(
                 error,
                 CONSENT_CLEANUP_PASSES,
                 || super::consent_ui::dismiss(pid, window_id),
-                |error| super::setup_ui::abort_pending(pid, window_id, error),
+                |error| handle.abort(pid, window_id, error),
                 || visible_consent_surfaces(pid),
                 || std::thread::sleep(Duration::from_millis(100)),
             )
@@ -1451,10 +1449,12 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         else {
             return false;
         };
-        // Taken here, not on the thread, so that a retry is refused from now on.
-        // The handle lives until the consent cleanup ends as well, which would
-        // otherwise dismiss the retry's own prompt.
-        let mut handle = super::setup_ui::take_pending_to_undo(pid, window_id);
+        // A commit or rollback that already took the handle finishes the job.
+        let Some(mut handle) = super::setup_ui::take_pending(pid, window_id) else {
+            return true;
+        };
+        // The handle, and with it the claim, lives until the consent cleanup
+        // ends, which would otherwise dismiss a retry's own prompt.
         let started = std::thread::Builder::new()
             .name("browser-setup-rollback".to_owned())
             .spawn(move || {
@@ -1466,9 +1466,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                     CONSENT_CLEANUP_PASSES,
                     || super::consent_ui::dismiss(pid, window_id),
                     |error| {
-                        if let Some(handle) = handle.as_mut() {
-                            handle.roll_back_abandoned();
-                        }
+                        handle.roll_back_abandoned();
                         error
                     },
                     || visible_consent_surfaces(pid),
