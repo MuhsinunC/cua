@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     sync::{Mutex, OnceLock},
 };
 
@@ -26,6 +26,7 @@ use crate::ax::tree::{
     DEFAULT_MAX_ELEMENTS,
 };
 use crate::ax::WindowScope;
+use crate::windows::WindowInfo;
 
 fn field_equals(node: &AXNode, expected: &str) -> bool {
     [
@@ -624,6 +625,16 @@ fn next_close_step(
     }
 }
 
+/// Whether WindowServer lists windows, but not this one. An empty list is a
+/// failed read and proves nothing.
+fn window_is_gone(windows: &[WindowInfo], window_id: u32) -> bool {
+    !windows.is_empty() && windows.iter().all(|window| window.window_id != window_id)
+}
+
+/// How long setup waits for the Close button of a new tab that is otherwise
+/// ready to use.
+const CLOSE_BUTTON_GRACE: Duration = Duration::from_millis(300);
+
 /// How long closing the setup tab may wait for a proof, or for a sent close to
 /// take effect. It re-walks the window because the proof is the whole tab
 /// strip, and this blocking thread has no run loop for an AXObserver.
@@ -656,38 +667,37 @@ impl SetupTab {
         }
     }
 
-    /// Close the tab by the first proof that holds: its own Close button, or
-    /// Command-W while it is provably the window's selected tab. Returns
-    /// whether it was closed; without a proof nothing is sent.
+    /// Close the tab by the first proof that holds: its own Close button, or,
+    /// where `allow_shortcut` is set, Command-W while it is provably the
+    /// window's selected tab. Returns whether the tab is proven gone; without a
+    /// proof nothing is sent.
     ///
     /// DevTools is not used: the existing-profile method policy has no
     /// `Target.closeTarget`, a connection of setup's own could raise another
     /// consent prompt, and the endpoint is gone after the switch is turned off.
-    fn close(&mut self, descriptor: &BrowserSetupDescriptor) -> bool {
+    fn close(&mut self, descriptor: &BrowserSetupDescriptor, allow_shortcut: bool) -> bool {
         if let Some(button) = self.close_button.take() {
-            let pressed = self.press_close_button(button);
+            self.press_close_button(button);
             unsafe { CFRelease(button as CFTypeRef) };
-            if pressed {
-                return true;
-            }
         }
-        let deadline = Instant::now() + SETUP_TAB_CLOSE_TIMEOUT;
+        let mut deadline = Instant::now() + SETUP_TAB_CLOSE_TIMEOUT;
         // Trying the shortcut moves the browser's key window, so only once.
-        let mut shortcut_tried = false;
+        let mut try_shortcut = allow_shortcut;
         loop {
             let tree = walk_window_controls(self.pid, self.window_id);
             let step = self.next_step(&tree, descriptor);
-            let closed = match step {
-                CloseStep::PressButton(button) => self.press_close_button(button),
-                CloseStep::Closed => true,
-                CloseStep::SendShortcut | CloseStep::Wait => false,
-            };
+            if let CloseStep::PressButton(button) = step {
+                self.press_close_button(button);
+                if self.close_sent {
+                    deadline = Instant::now() + SETUP_TAB_CLOSE_TIMEOUT;
+                }
+            }
             release_actionable_nodes(&tree.nodes);
-            if closed {
+            if step == CloseStep::Closed {
                 return true;
             }
-            if step == CloseStep::SendShortcut && !shortcut_tried {
-                shortcut_tried = true;
+            if step == CloseStep::SendShortcut && try_shortcut {
+                try_shortcut = false;
                 if self.close_by_shortcut(descriptor) {
                     return true;
                 }
@@ -700,6 +710,15 @@ impl SetupTab {
     }
 
     fn next_step(&self, tree: &TreeWalkResult, descriptor: &BrowserSetupDescriptor) -> CloseStep {
+        // Closing a window's last tab closes the window, so there is no tab
+        // strip left to read. A walk that merely failed to find the window is
+        // not that proof.
+        if self.close_sent
+            && tree.window_scope == Some(WindowScope::NotFound)
+            && window_is_gone(&crate::windows::all_windows_any_layer(), self.window_id)
+        {
+            return CloseStep::Closed;
+        }
         next_close_step(
             tree,
             self.element,
@@ -709,10 +728,10 @@ impl SetupTab {
         )
     }
 
-    fn press_close_button(&mut self, button: usize) -> bool {
+    /// An accepted press does not prove that the tab closed; the next walk does.
+    fn press_close_button(&mut self, button: usize) {
         let result = unsafe { perform_action(button as AXUIElementRef, "AXPress") };
         self.close_sent = press_may_have_landed(result);
-        result == kAXErrorSuccess
     }
 
     /// Command-W for the approved window only. Returns whether the tab closed.
@@ -1402,7 +1421,11 @@ fn checkbox_state(value: Option<bool>) -> Result<CheckboxState, BrowserRefusal> 
 }
 
 pub struct SetupUiHandle {
+    pid: i32,
+    window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
+    /// Committed or aborted: dropping the handle has nothing left to undo.
+    settled: bool,
     /// `None` when the approved window already displayed the setup page.
     setup_tab: Option<SetupTab>,
     enable_attempted: bool,
@@ -1425,6 +1448,34 @@ fn remote_debugging_cleanup_required(enabled: bool, mutation_possible: bool) -> 
 }
 
 impl SetupUiHandle {
+    fn new(
+        pid: i32,
+        window_id: u32,
+        descriptor: &'static BrowserSetupDescriptor,
+        setup_tab: Option<SetupTab>,
+    ) -> Self {
+        Self {
+            pid,
+            window_id,
+            descriptor,
+            settled: false,
+            opened_setup_page: setup_tab.is_some(),
+            setup_tab,
+            enable_attempted: false,
+            trusted_checkbox_fallback_attempted: false,
+            pixel_checkbox_attempts: 0,
+            last_pixel_checkbox_attempt: None,
+            setup_navigation_committed: false,
+            remote_debugging_mutation_possible: false,
+            pixel_checkbox: None,
+            enabled_remote_debugging: false,
+            used_bounded_pixel_fallback: false,
+            focused_setup_address_field: false,
+            foregrounded_window: false,
+            injected_global_input: false,
+        }
+    }
+
     fn rollback_remote_debugging(&mut self, pid: i32, window_id: u32) -> bool {
         if !remote_debugging_cleanup_required(
             self.enabled_remote_debugging,
@@ -1574,8 +1625,8 @@ impl SetupUiHandle {
         let foregrounded_window = self.foregrounded_window;
         let injected_global_input = self.injected_global_input;
         // The page holds the checkbox, so it closes only after the rollback.
-        let closed_setup_page = self.close_setup_tab().unwrap_or(false);
-        self.setup_tab = None;
+        let closed_setup_page = self.close_setup_tab();
+        self.settled = true;
         let mut error = error;
         let cause = error.detail.take();
         error.with_detail(serde_json::json!({
@@ -1593,45 +1644,75 @@ impl SetupUiHandle {
         }))
     }
 
-    pub fn close_for_success(
-        mut self,
-        pid: i32,
-        window_id: u32,
-    ) -> Result<Option<bool>, BrowserRefusal> {
-        match self.close_setup_tab() {
-            Some(false) => {}
-            closed => {
-                self.setup_tab = None;
-                return Ok(closed);
-            }
-        }
-        let product_name = self.descriptor.product_name;
-        Err(self.abort(
-            pid,
-            window_id,
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!(
-                    "{product_name}'s temporary setup tab could not be closed by an exact proof"
-                ),
-            ),
-        ))
+    /// Keep the setup and close its tab. Returns whether a tab was opened and
+    /// is proven closed. A tab left open never undoes a setup that worked.
+    fn close_for_success(mut self) -> bool {
+        self.settled = true;
+        self.close_setup_tab()
     }
 
-    /// Close the temporary setup tab. `None` means the approved window was
-    /// already displaying the exact setup page and no tab was opened.
-    fn close_setup_tab(&mut self) -> Option<bool> {
-        Some(self.setup_tab.as_mut()?.close(self.descriptor))
+    /// Close the temporary setup tab. `false` also when the approved window
+    /// was already displaying the exact setup page and no tab was opened.
+    fn close_setup_tab(&mut self) -> bool {
+        self.setup_tab
+            .as_mut()
+            .is_some_and(|tab| tab.close(self.descriptor, true))
+    }
+
+    /// Undo a setup that nobody waits for any more. Only turning the switch
+    /// back off may fall back to a click or a key; the tab closes by its own
+    /// Close button or stays.
+    fn roll_back_abandoned(mut self) {
+        let (pid, window_id) = (self.pid, self.window_id);
+        if !with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id)) {
+            tracing::error!(
+                pid,
+                window_id,
+                "an abandoned browser setup could not turn remote debugging back off"
+            );
+        }
+        let descriptor = self.descriptor;
+        if let Some(tab) = self.setup_tab.as_mut() {
+            if !tab.close(descriptor, false) {
+                tracing::warn!(
+                    pid,
+                    window_id,
+                    "an abandoned browser setup left its tab open"
+                );
+            }
+        }
     }
 }
 
 impl Drop for SetupUiHandle {
-    /// Backstop for a handle that was neither committed nor aborted.
+    /// Backstop for a handle that was neither committed nor aborted, such as
+    /// one whose request was cancelled. The cleanup takes seconds and the last
+    /// owner can be an async worker, so it runs on a thread of its own.
     fn drop(&mut self) {
-        if let Some((pid, window_id)) = self.setup_tab.as_ref().map(|tab| (tab.pid, tab.window_id))
-        {
-            with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id));
-            self.close_setup_tab();
+        let undo_switch = remote_debugging_cleanup_required(
+            self.enabled_remote_debugging,
+            self.remote_debugging_mutation_possible,
+        );
+        if self.settled || (self.setup_tab.is_none() && !undo_switch) {
+            return;
+        }
+        let mut abandoned = Self::new(
+            self.pid,
+            self.window_id,
+            self.descriptor,
+            self.setup_tab.take(),
+        );
+        // One attempt: dropping this one must not start another.
+        abandoned.settled = true;
+        abandoned.setup_navigation_committed = self.setup_navigation_committed;
+        abandoned.pixel_checkbox = self.pixel_checkbox;
+        abandoned.enabled_remote_debugging = self.enabled_remote_debugging;
+        abandoned.remote_debugging_mutation_possible = self.remote_debugging_mutation_possible;
+        let started = std::thread::Builder::new()
+            .name("browser-setup-rollback".to_owned())
+            .spawn(move || abandoned.roll_back_abandoned());
+        if let Err(error) = started {
+            tracing::error!(%error, "could not start the rollback of an abandoned browser setup");
         }
     }
 }
@@ -1643,25 +1724,17 @@ fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn retain_pending(
-    pid: i32,
-    window_id: u32,
-    handle: SetupUiHandle,
-) -> Result<(), BrowserRefusal> {
-    let mut pending = pending_setups().lock().unwrap();
-    if pending.contains_key(&(pid, window_id)) {
-        drop(pending);
-        return Err(handle.abort(
-            pid,
-            window_id,
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingAmbiguous,
-                "another approved browser setup is already pending for this exact window",
-            ),
-        ));
+/// Keep `handle` until the setup is committed or aborted. Hands it back when
+/// another setup is already pending for the window: aborting it blocks, so that
+/// is the caller's to place.
+pub fn retain_pending(pid: i32, window_id: u32, handle: SetupUiHandle) -> Option<SetupUiHandle> {
+    match pending_setups().lock().unwrap().entry((pid, window_id)) {
+        Entry::Occupied(_) => Some(handle),
+        Entry::Vacant(slot) => {
+            slot.insert(handle);
+            None
+        }
     }
-    pending.insert((pid, window_id), handle);
-    Ok(())
 }
 
 pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> {
@@ -1675,7 +1748,7 @@ pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> 
                 "the exact pending browser setup cleanup handle is missing",
             )
         })?;
-    Ok(handle.close_for_success(pid, window_id)?.unwrap_or(false))
+    Ok(handle.close_for_success())
 }
 
 pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
@@ -1696,24 +1769,20 @@ fn set_remote_debugging(
     let initial = initial_setup_tree(pid, window_id, descriptor);
     let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
     let mut handle = match initial_checkbox {
-        Ok(Some(_)) => SetupUiHandle {
-            descriptor,
-            setup_tab: None,
-            enable_attempted: false,
-            trusted_checkbox_fallback_attempted: false,
-            pixel_checkbox_attempts: 0,
-            last_pixel_checkbox_attempt: None,
-            setup_navigation_committed: false,
-            remote_debugging_mutation_possible: false,
-            pixel_checkbox: None,
-            opened_setup_page: false,
-            enabled_remote_debugging: false,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field: false,
-            foregrounded_window: false,
-            injected_global_input: false,
-        },
+        Ok(Some(_)) => SetupUiHandle::new(pid, window_id, descriptor, None),
         Ok(None) => {
+            // Only a complete walk can tell the new tab from the others, so
+            // refuse before there is a tab to leave behind.
+            if !walk_is_complete(&initial) {
+                release_actionable_nodes(&initial.nodes);
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!(
+                        "the approved {} window's controls could not be read completely, so no setup tab was opened",
+                        descriptor.product_name
+                    ),
+                ));
+            }
             let new_tab = new_tab_button(&initial.nodes, descriptor);
             let new_tab = match new_tab {
                 Ok(element) => element,
@@ -1747,15 +1816,19 @@ fn set_remote_debugging(
             }
             let deadline = Instant::now() + Duration::from_secs(2);
             // The tab can be exposed before its Close button or its selection,
-            // and a walk can be cut off, so all of these keep waiting.
+            // and a walk can be cut off, so all of these keep waiting. The
+            // button gets only a short grace: closing looks for it again.
+            let mut selected_since: Option<Instant> = None;
             let (created, new_tab) = loop {
                 let created = walk_window_controls(pid, window_id);
                 let new_tab = find_new_tab(&initial.nodes, &created, is_same_element, descriptor);
                 let settled = match &new_tab {
                     NewTab::Missing | NewTab::CutOff => false,
                     NewTab::One { tab, close_buttons } => {
-                        !close_buttons.is_empty()
-                            && only_selected_tab(&created.nodes, *tab, is_same_element).is_some()
+                        only_selected_tab(&created.nodes, *tab, is_same_element).is_some() && {
+                            let since = *selected_since.get_or_insert_with(Instant::now);
+                            !close_buttons.is_empty() || since.elapsed() >= CLOSE_BUTTON_GRACE
+                        }
                     }
                     NewTab::Several => true,
                 };
@@ -1795,23 +1868,8 @@ fn set_remote_debugging(
                 [button] => Some(*button),
                 _ => None,
             };
-            let mut handle = SetupUiHandle {
-                descriptor,
-                setup_tab: Some(SetupTab::new(pid, window_id, tab, close_button)),
-                enable_attempted: false,
-                trusted_checkbox_fallback_attempted: false,
-                pixel_checkbox_attempts: 0,
-                last_pixel_checkbox_attempt: None,
-                setup_navigation_committed: false,
-                remote_debugging_mutation_possible: false,
-                pixel_checkbox: None,
-                opened_setup_page: true,
-                enabled_remote_debugging: false,
-                used_bounded_pixel_fallback: false,
-                focused_setup_address_field: false,
-                foregrounded_window: false,
-                injected_global_input: false,
-            };
+            let setup_tab = SetupTab::new(pid, window_id, tab, close_button);
+            let mut handle = SetupUiHandle::new(pid, window_id, descriptor, Some(setup_tab));
             if close_buttons.len() > 1 {
                 release_actionable_nodes(&created.nodes);
                 return Err(handle.abort(
@@ -2360,8 +2418,9 @@ pub fn disable(
     let handle = with_menus_collapsed(true, || {
         set_remote_debugging(pid, window_id, descriptor, false)
     })?;
-    // Unticking is confirmed by now, so the page can go.
-    Ok(handle.close_for_success(pid, window_id)?.unwrap_or(false))
+    // Unticking is confirmed by now, so the page can go. A tab left open is not
+    // an error: a retry would only open another one.
+    Ok(handle.close_for_success())
 }
 
 #[cfg(test)]
@@ -3421,6 +3480,32 @@ mod tests {
         assert_eq!(close_step(&window, true), CloseStep::Closed);
         // Gone without a close of ours: moved to another window, for one.
         assert_eq!(close_step(&window, false), CloseStep::Wait);
+
+        // The window's last tab takes the window along. Only a list that was
+        // read and lacks the window proves that.
+        window.window_scope = Some(WindowScope::NotFound);
+        assert_eq!(close_step(&window, true), CloseStep::Wait);
+        let listed = WindowInfo {
+            window_id: 42,
+            pid: 7,
+            app_name: String::new(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            layer: 0,
+            z_index: 0,
+            is_on_screen: false,
+            current_space_id: None,
+            on_current_space: None,
+            space_ids: None,
+        };
+        assert!(!window_is_gone(&[], 42));
+        assert!(!window_is_gone(std::slice::from_ref(&listed), 42));
+        assert!(window_is_gone(&[listed], 43));
 
         assert!(press_may_have_landed(kAXErrorSuccess));
         assert!(press_may_have_landed(

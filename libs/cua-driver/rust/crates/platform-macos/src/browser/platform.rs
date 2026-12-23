@@ -1297,9 +1297,24 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 }
             }
         };
-        let endpoint = match endpoint_result {
+        // No await between retaining the handle and returning: the caller takes
+        // over its rollback from there.
+        let retained = match endpoint_result {
+            Ok(endpoint) => match super::setup_ui::retain_pending(pid, window_id, handle) {
+                None => Ok(endpoint),
+                Some(handle) => Err((
+                    handle,
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserBindingAmbiguous,
+                        "another approved browser setup is already pending for this exact window",
+                    ),
+                )),
+            },
+            Err(error) => Err((handle, error)),
+        };
+        let endpoint = match retained {
             Ok(endpoint) => endpoint,
-            Err(error) => {
+            Err((handle, error)) => {
                 let error =
                     tokio::task::spawn_blocking(move || handle.abort(pid, window_id, error))
                         .await
@@ -1312,7 +1327,6 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 return Err(error);
             }
         };
-        super::setup_ui::retain_pending(pid, window_id, handle)?;
 
         Ok(ExistingProfileSetupOutcome {
             opened_setup_page,
