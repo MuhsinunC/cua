@@ -542,6 +542,13 @@ pub trait BrowserPlatform: Send + Sync {
         error
     }
 
+    /// Undo a setup whose request ended before commit, with nobody waiting.
+    /// Called from `Drop`, so it must not block. Returns whether the adapter
+    /// took this over; otherwise core runs `abort_existing_profile_setup`.
+    fn abandon_existing_profile_setup(&self, _request: ExistingProfileSetupRequest) -> bool {
+        false
+    }
+
     /// Handle one pending browser-owned connection prompt. Implementations
     /// must use exact native semantics and may perform at most one declared
     /// consent action for this request. Generic dialog automation is forbidden.

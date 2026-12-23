@@ -283,6 +283,17 @@ impl Drop for PendingExistingProfileSetup {
             return;
         }
         let request = self.request.clone();
+        if self
+            .platform
+            .abandon_existing_profile_setup(request.clone())
+        {
+            tracing::warn!(
+                pid = request.pid,
+                window_id = request.window_id,
+                "existing-profile setup dropped before commit or rollback; the platform is undoing it"
+            );
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::error!(
                 pid = request.pid,

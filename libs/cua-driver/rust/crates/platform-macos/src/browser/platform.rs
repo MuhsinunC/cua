@@ -1121,6 +1121,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         &self,
         pid: i64,
     ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
+        super::setup_ui::refuse_unsettled_setup(pid)?;
         self.discover_endpoint(pid, true).await
     }
 
@@ -1442,6 +1443,42 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("could not roll back exact browser setup: {join_error}"),
             )
         })
+    }
+
+    fn abandon_existing_profile_setup(&self, request: ExistingProfileSetupRequest) -> bool {
+        let (Ok(pid), Ok(window_id)) =
+            (i32::try_from(request.pid), u32::try_from(request.window_id))
+        else {
+            return false;
+        };
+        // Taken here, not on the thread, so that a retry is refused from now on.
+        // The handle lives until the consent cleanup ends as well, which would
+        // otherwise dismiss the retry's own prompt.
+        let mut handle = super::setup_ui::take_pending_to_undo(pid, window_id);
+        let started = std::thread::Builder::new()
+            .name("browser-setup-rollback".to_owned())
+            .spawn(move || {
+                let _ = run_failed_prepare_consent_cleanup(
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserBindingStale,
+                        "the existing-profile setup request ended before commit",
+                    ),
+                    CONSENT_CLEANUP_PASSES,
+                    || super::consent_ui::dismiss(pid, window_id),
+                    |error| {
+                        if let Some(handle) = handle.as_mut() {
+                            handle.roll_back_abandoned();
+                        }
+                        error
+                    },
+                    || visible_consent_surfaces(pid),
+                    || std::thread::sleep(Duration::from_millis(100)),
+                );
+            });
+        if let Err(error) = started {
+            tracing::error!(%error, "could not start the rollback of an abandoned browser setup");
+        }
+        true
     }
 
     async fn handle_existing_profile_consent(

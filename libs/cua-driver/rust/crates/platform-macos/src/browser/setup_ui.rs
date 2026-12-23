@@ -1443,6 +1443,8 @@ pub struct SetupUiHandle {
     descriptor: &'static BrowserSetupDescriptor,
     /// Committed or aborted: dropping the handle has nothing left to undo.
     settled: bool,
+    /// Held by a setup, not by a turn-off, until it is committed or undone.
+    turn: Option<SetupTurn>,
     /// `None` when the approved window already displayed the setup page.
     setup_tab: Option<SetupTab>,
     enable_attempted: bool,
@@ -1476,6 +1478,7 @@ impl SetupUiHandle {
             window_id,
             descriptor,
             settled: false,
+            turn: None,
             opened_setup_page: setup_tab.is_some(),
             setup_tab,
             enable_attempted: false,
@@ -1493,7 +1496,9 @@ impl SetupUiHandle {
         }
     }
 
-    fn rollback_remote_debugging(&mut self, pid: i32, window_id: u32) -> bool {
+    /// Turn the switch back off. Without `allow_input` only the checkbox's own
+    /// accessibility press is tried: no click, no key and no activation.
+    fn rollback_remote_debugging(&mut self, pid: i32, window_id: u32, allow_input: bool) -> bool {
         if !remote_debugging_cleanup_required(
             self.enabled_remote_debugging,
             self.remote_debugging_mutation_possible,
@@ -1521,7 +1526,8 @@ impl SetupUiHandle {
                                 } else {
                                     Some(false)
                                 }
-                            } else if self.descriptor.product == BrowserProduct::MicrosoftEdge
+                            } else if allow_input
+                                && self.descriptor.product == BrowserProduct::MicrosoftEdge
                                 && !trusted_fallback_attempted
                             {
                                 let center =
@@ -1586,7 +1592,7 @@ impl SetupUiHandle {
                             self.pixel_checkbox
                                 .is_none_or(|original| original.same_control_as(checkbox, 3.0)),
                         ),
-                        Ok(Some(checkbox)) if !trusted_fallback_attempted => {
+                        Ok(Some(checkbox)) if allow_input && !trusted_fallback_attempted => {
                             if self
                                 .pixel_checkbox
                                 .is_some_and(|original| !original.same_control_as(checkbox, 3.0))
@@ -1634,8 +1640,9 @@ impl SetupUiHandle {
     pub fn abort(mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
         let enabled_remote_debugging =
             self.enabled_remote_debugging || self.remote_debugging_mutation_possible;
-        let restored_remote_debugging =
-            with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id));
+        let restored_remote_debugging = with_menus_collapsed(true, || {
+            self.rollback_remote_debugging(pid, window_id, true)
+        });
         let used_bounded_pixel_fallback = self.used_bounded_pixel_fallback;
         let opened_setup_page = self.opened_setup_page;
         let focused_setup_address_field = self.focused_setup_address_field;
@@ -1662,7 +1669,8 @@ impl SetupUiHandle {
     }
 
     /// Keep the setup and close its tab. Returns whether a tab was opened and
-    /// is proven closed. A tab left open never undoes a setup that worked.
+    /// is proven closed. A tab left open never undoes a setup that worked; the
+    /// Linux and Windows setups still roll back in that case.
     fn close_for_success(mut self) -> bool {
         self.settled = true;
         self.close_setup_tab()
@@ -1676,16 +1684,20 @@ impl SetupUiHandle {
             .is_some_and(|tab| tab.close(self.descriptor, true))
     }
 
-    /// Undo a setup that nobody waits for any more. Only turning the switch
-    /// back off may fall back to a click or a key; the tab closes by its own
-    /// Close button or stays.
-    fn roll_back_abandoned(mut self) {
+    /// Undo a setup that nobody waits for any more. The user may be working in
+    /// another app by now, so this only presses accessibility controls: it
+    /// never activates a window, clicks or sends a key. Blocks for seconds.
+    pub fn roll_back_abandoned(&mut self) {
+        self.settled = true;
         let (pid, window_id) = (self.pid, self.window_id);
-        if !with_menus_collapsed(true, || self.rollback_remote_debugging(pid, window_id)) {
+        let restored = with_menus_collapsed(true, || {
+            self.rollback_remote_debugging(pid, window_id, false)
+        });
+        if !restored {
             tracing::error!(
                 pid,
                 window_id,
-                "an abandoned browser setup could not turn remote debugging back off"
+                "remote debugging may still be on: an abandoned browser setup could not turn it back off"
             );
         }
         let descriptor = self.descriptor;
@@ -1721,6 +1733,10 @@ impl Drop for SetupUiHandle {
         );
         // One attempt: dropping this one must not start another.
         abandoned.settled = true;
+        abandoned.turn = self.turn.take();
+        if let Some(turn) = &abandoned.turn {
+            turn.set_retained(false);
+        }
         abandoned.setup_navigation_committed = self.setup_navigation_committed;
         abandoned.pixel_checkbox = self.pixel_checkbox;
         abandoned.enabled_remote_debugging = self.enabled_remote_debugging;
@@ -1736,6 +1752,62 @@ impl Drop for SetupUiHandle {
 
 type PendingSetupKey = (i32, u32);
 
+/// The windows with a setup that is running, retained or being undone. The
+/// value is true while it is retained: proven to work and waiting for commit.
+fn setup_turns() -> &'static Mutex<HashMap<PendingSetupKey, bool>> {
+    static TURNS: OnceLock<Mutex<HashMap<PendingSetupKey, bool>>> = OnceLock::new();
+    TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One setup's claim on its window, released on drop. It outlives a cancelled
+/// request, so a retry cannot start under the rollback of the first one.
+struct SetupTurn(PendingSetupKey);
+
+impl SetupTurn {
+    fn take(pid: i32, window_id: u32) -> Result<Self, BrowserRefusal> {
+        let key = (pid, window_id);
+        match setup_turns().lock().unwrap().entry(key) {
+            Entry::Occupied(_) => Err(setup_in_progress()),
+            Entry::Vacant(slot) => {
+                slot.insert(false);
+                Ok(Self(key))
+            }
+        }
+    }
+
+    fn set_retained(&self, retained: bool) {
+        setup_turns().lock().unwrap().insert(self.0, retained);
+    }
+}
+
+impl Drop for SetupTurn {
+    fn drop(&mut self) {
+        setup_turns().lock().unwrap().remove(&self.0);
+    }
+}
+
+fn setup_in_progress() -> BrowserRefusal {
+    BrowserRefusal::new(
+        BrowserRefusalCode::BrowserRouteUnavailable,
+        "another remote-debugging setup of this browser is still running or being undone; try again in a few seconds",
+    )
+}
+
+/// Refuse while a setup in this browser is running or being undone: its
+/// endpoint can be up already and still go away.
+pub fn refuse_unsettled_setup(pid: i64) -> Result<(), BrowserRefusal> {
+    let unsettled = setup_turns()
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|((owner, _), retained)| i64::from(*owner) == pid && !*retained);
+    if unsettled {
+        Err(setup_in_progress())
+    } else {
+        Ok(())
+    }
+}
+
 fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
     static PENDING: OnceLock<Mutex<HashMap<PendingSetupKey, SetupUiHandle>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1748,6 +1820,9 @@ pub fn retain_pending(pid: i32, window_id: u32, handle: SetupUiHandle) -> Option
     match pending_setups().lock().unwrap().entry((pid, window_id)) {
         Entry::Occupied(_) => Some(handle),
         Entry::Vacant(slot) => {
+            if let Some(turn) = &handle.turn {
+                turn.set_retained(true);
+            }
             slot.insert(handle);
             None
         }
@@ -1768,8 +1843,18 @@ pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> 
     Ok(handle.close_for_success())
 }
 
+/// Take the retained setup of this window to undo it. The lock is released on
+/// return: undoing blocks for seconds.
+pub fn take_pending_to_undo(pid: i32, window_id: u32) -> Option<SetupUiHandle> {
+    let handle = pending_setups().lock().unwrap().remove(&(pid, window_id))?;
+    if let Some(turn) = &handle.turn {
+        turn.set_retained(false);
+    }
+    Some(handle)
+}
+
 pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
-    match pending_setups().lock().unwrap().remove(&(pid, window_id)) {
+    match take_pending_to_undo(pid, window_id) {
         Some(handle) => handle.abort(pid, window_id, error),
         None => error.with_detail(serde_json::json!({
             "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
@@ -2422,9 +2507,12 @@ pub fn enable(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    with_menus_collapsed(true, || {
+    let turn = SetupTurn::take(pid, window_id)?;
+    let mut handle = with_menus_collapsed(true, || {
         set_remote_debugging(pid, window_id, descriptor, true)
-    })
+    })?;
+    handle.turn = Some(turn);
+    Ok(handle)
 }
 
 pub fn disable(
@@ -3535,6 +3623,23 @@ mod tests {
         ));
         assert!(!press_may_have_landed(kAXErrorInvalidUIElement));
         assert!(!press_may_have_landed(kAXErrorActionUnsupported));
+    }
+
+    #[test]
+    fn a_window_takes_one_setup_at_a_time_until_it_is_undone() {
+        // No real process has a negative pid.
+        let pid = -4242;
+        let turn = SetupTurn::take(pid, 1).unwrap();
+        assert!(SetupTurn::take(pid, 1).is_err());
+        assert!(refuse_unsettled_setup(i64::from(pid)).is_err());
+        turn.set_retained(true);
+        assert!(SetupTurn::take(pid, 1).is_err());
+        assert!(refuse_unsettled_setup(i64::from(pid)).is_ok());
+        turn.set_retained(false);
+        assert!(refuse_unsettled_setup(i64::from(pid)).is_err());
+        drop(turn);
+        assert!(refuse_unsettled_setup(i64::from(pid)).is_ok());
+        assert!(SetupTurn::take(pid, 1).is_ok());
     }
 
     #[test]
