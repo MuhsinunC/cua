@@ -791,6 +791,9 @@ pub(crate) fn press_menu_item_in_front(
         }
     });
     if let Some(prior) = prior_window {
+        // The menu acts on whichever window is key when the app handles the
+        // press, which can be after it answered.
+        std::thread::sleep(Duration::from_millis(200));
         let _ = focus_exact_window(pid, prior);
     }
     result.map(|_| ()).map_err(|error| FrontPressError {

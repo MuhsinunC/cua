@@ -584,6 +584,25 @@ fn only_selected_tab(
     }
 }
 
+/// What the window's one address field holds; empty for a blank tab.
+fn shown_address(nodes: &[AXNode], same_element: impl Fn(usize, usize) -> bool) -> Option<&str> {
+    let omniboxes = distinct_elements(
+        nodes.iter().enumerate().filter(|(_, node)| {
+            node.role == "AXTextField" && field_equals(node, "Address and search bar")
+        }),
+        same_element,
+    );
+    let [(_, omnibox)] = omniboxes.as_slice() else {
+        return None;
+    };
+    // The walker reports an empty field's hint text as its value.
+    Some(if omnibox.value == omnibox.placeholder {
+        ""
+    } else {
+        omnibox.value.as_deref().unwrap_or_default().trim()
+    })
+}
+
 /// Whether `tab` is the only selected tab and still shows what setup put
 /// there: the setup page, or the blank new tab when setup stopped before the
 /// page loaded. A blank tab's address field is empty or holds as much of the
@@ -597,20 +616,8 @@ fn tab_shows_setup(
     let Some(tab) = only_selected_tab(nodes, tab, &same_element) else {
         return false;
     };
-    let omniboxes = distinct_elements(
-        nodes.iter().enumerate().filter(|(_, node)| {
-            node.role == "AXTextField" && field_equals(node, "Address and search bar")
-        }),
-        same_element,
-    );
-    let [(_, omnibox)] = omniboxes.as_slice() else {
+    let Some(address) = shown_address(nodes, same_element) else {
         return false;
-    };
-    // The walker reports an empty field's hint text as its value.
-    let address = if omnibox.value == omnibox.placeholder {
-        ""
-    } else {
-        omnibox.value.as_deref().unwrap_or_default().trim()
     };
     let setup_page = address.eq_ignore_ascii_case(descriptor.setup_url)
         && descriptor
@@ -1983,10 +1990,13 @@ fn set_remote_debugging(
                 let settled = match &new_tab {
                     NewTab::Missing | NewTab::CutOff => false,
                     NewTab::One { tab, close_buttons } => {
-                        only_selected_tab(&created.nodes, *tab, is_same_element).is_some() && {
-                            let since = *selected_since.get_or_insert_with(Instant::now);
-                            !close_buttons.is_empty() || since.elapsed() >= CLOSE_BUTTON_GRACE
-                        }
+                        only_selected_tab(&created.nodes, *tab, is_same_element).is_some()
+                            && (!crowded
+                                || shown_address(&created.nodes, is_same_element) == Some(""))
+                            && {
+                                let since = *selected_since.get_or_insert_with(Instant::now);
+                                !close_buttons.is_empty() || since.elapsed() >= CLOSE_BUTTON_GRACE
+                            }
                     }
                     NewTab::Several => true,
                 };
@@ -2007,10 +2017,13 @@ fn set_remote_debugging(
             };
             let (tab, close_buttons) = match new_tab {
                 // A full strip can also show one of the user's tabs that was
-                // hidden before, so there the tab must be blank and active too.
+                // hidden before, so there the tab must be active and its address
+                // empty too. Its name proves nothing: an extension can replace
+                // the new-tab page.
                 NewTab::One { tab, .. }
                     if crowded
-                        && !tab_shows_setup(&created.nodes, tab, is_same_element, descriptor) =>
+                        && (only_selected_tab(&created.nodes, tab, is_same_element).is_none()
+                            || shown_address(&created.nodes, is_same_element) != Some("")) =>
                 {
                     return unproven(
                         "did not show the new tab as its active one",
