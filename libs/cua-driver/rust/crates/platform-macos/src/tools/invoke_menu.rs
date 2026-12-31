@@ -728,7 +728,8 @@ unsafe fn invoke_path_in_background(
 }
 
 /// Press a menu item for one exact window, with its app in front for just that
-/// long: some items are enabled only then. No menu opens.
+/// long: some items are enabled only then. The menu opens only when the item
+/// still reads as disabled, because opening makes the app validate it again.
 pub(crate) fn press_menu_item_in_front(
     pid: i32,
     window_id: u32,
@@ -739,15 +740,23 @@ pub(crate) fn press_menu_item_in_front(
         .map(|title| (*title).to_owned())
         .collect::<Vec<_>>();
     crate::input::skylight::with_foreground_assist(pid, window_id, || {
-        unsafe { invoke_path_in_background(pid, window_id, &path, &PressAdmission::default()) }
-            .map(|_| ())
-            .map_err(|error| match error {
-                BackgroundPressError::Disabled { message, .. }
-                | BackgroundPressError::Other(message) => anyhow::anyhow!(message),
-                error @ BackgroundPressError::UnboundWindow { .. } => {
-                    anyhow::anyhow!("the approved window did not become key: {error:?}")
-                }
-            })
+        focus_exact_window(pid, window_id).map_err(anyhow::Error::msg)?;
+        let pressed =
+            unsafe { invoke_path_in_background(pid, window_id, &path, &PressAdmission::default()) };
+        match pressed {
+            Ok(_) => Ok(()),
+            Err(BackgroundPressError::Disabled { .. }) => {
+                // Nothing was pressed yet, and the window has to be in front
+                // again: the menu acts on whichever window is.
+                focus_exact_window(pid, window_id)
+                    .and_then(|()| unsafe { invoke_path(pid, &path) })
+                    .map_err(anyhow::Error::msg)
+            }
+            Err(BackgroundPressError::Other(message)) => Err(anyhow::anyhow!(message)),
+            Err(error @ BackgroundPressError::UnboundWindow { .. }) => Err(anyhow::anyhow!(
+                "the approved window did not become key: {error:?}"
+            )),
+        }
     })
     .map(|_| ())
 }
