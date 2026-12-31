@@ -271,7 +271,9 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
     order.iter().copied().find(|action| supports(action))
 }
 
-unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
+/// With `only_for`, the final item is pressed only while that window is the
+/// app's key and main one.
+unsafe fn invoke_path(pid: i32, only_for: Option<u32>, path: &[String]) -> Result<(), String> {
     let app = AXUIElementCreateApplication(pid);
     if app.is_null() {
         return Err("invoke_menu: target application is unavailable".into());
@@ -311,6 +313,12 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                     return Err(error);
                 }
             };
+            if let Some(window_id) = only_for.filter(|_| depth + 1 == path.len()) {
+                if require_live_menu_window(app, window_id).is_err() {
+                    CFRelease(target as CFTypeRef);
+                    return Err("invoke_menu: another window became key".into());
+                }
+            }
             pressed = true;
             let error = perform_action(target, action);
             CFRelease(target as CFTypeRef);
@@ -737,18 +745,31 @@ pub(crate) struct FrontPressError {
 /// Press a menu item for one exact window, with its app in front for just that
 /// long: some items are enabled only then. The menu opens only when the item
 /// still reads as disabled, because opening makes the app validate it again.
+/// `still_wanted` is asked once the window is in front, before anything is
+/// pressed.
 pub(crate) fn press_menu_item_in_front(
     pid: i32,
     window_id: u32,
     path: &[&str],
+    still_wanted: impl Fn() -> bool,
 ) -> Result<(), FrontPressError> {
     let path = path
         .iter()
         .map(|title| (*title).to_owned())
         .collect::<Vec<_>>();
     let mut may_have_pressed = false;
-    crate::input::skylight::with_foreground_assist(pid, window_id, || {
+    // The assist below gives the front back to another app, but not to another
+    // window of this one.
+    let prior_window = (crate::apps::frontmost_pid() == Some(pid))
+        .then(|| crate::ax::bindings::focused_window_id_of_pid(pid))
+        .flatten()
+        .map(|window| window.own)
+        .filter(|prior| *prior != window_id);
+    let result = crate::input::skylight::with_foreground_assist(pid, window_id, || {
         focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
+        if !still_wanted() {
+            anyhow::bail!("the window changed while it came forward");
+        }
         let pressed =
             unsafe { invoke_path_in_background(pid, window_id, &path, &PressAdmission::default()) };
         match pressed {
@@ -758,7 +779,7 @@ pub(crate) fn press_menu_item_in_front(
                 // again: the menu acts on whichever window is.
                 focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
                 may_have_pressed = true;
-                unsafe { invoke_path(pid, &path) }.map_err(anyhow::Error::msg)
+                unsafe { invoke_path(pid, Some(window_id), &path) }.map_err(anyhow::Error::msg)
             }
             Err(BackgroundPressError::Other(message)) => {
                 may_have_pressed = true;
@@ -768,20 +789,30 @@ pub(crate) fn press_menu_item_in_front(
                 "the approved window did not become key: {error:?}"
             )),
         }
-    })
-    .map(|_| ())
-    .map_err(|error| FrontPressError {
+    });
+    if let Some(prior) = prior_window {
+        let _ = focus_exact_window(pid, prior);
+    }
+    result.map(|_| ()).map_err(|error| FrontPressError {
         message: error.to_string(),
         may_have_pressed,
     })
 }
 
+/// How often [`focus_exact_window_retrying`] tries.
+const FRONT_ATTEMPTS: u32 = 3;
+
 /// [`focus_exact_window`], again when it does not hold: a restore of the prior
-/// app that was already under way can still take the front back once.
+/// app that was already under way can still take the front back.
 fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
-    (0..2)
-        .find_map(|_| focus_exact_window(pid, window_id).ok())
-        .map_or_else(|| focus_exact_window(pid, window_id), Ok)
+    let mut result = Ok(());
+    for _ in 0..FRONT_ATTEMPTS {
+        result = focus_exact_window(pid, window_id);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
 }
 
 /// The file behind a document window (its `AXDocument` URL), if any.
@@ -1051,7 +1082,7 @@ impl Tool for InvokeMenuTool {
             let needs_activation = prior_frontmost != Some(pid);
 
             let result = focus_exact_window(pid, window_id)
-                .and_then(|()| unsafe { invoke_path(pid, &path) });
+                .and_then(|()| unsafe { invoke_path(pid, None, &path) });
 
             // Restore the exact prior key window when one was observable,
             // including across applications. Falling back to app activation

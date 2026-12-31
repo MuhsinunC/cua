@@ -422,29 +422,34 @@ fn new_tab_button(
 /// of its accessibility tree.
 const NARROWEST_TAB: f64 = 32.0;
 
-/// Whether one more tab at the end of the strip might not be shown.
+/// Whether one more tab at the end of the strip might not be shown: with the
+/// room it takes shared among all of them, the tabs would be at their narrowest
+/// or within a point of it.
 fn tab_strip_is_crowded(nodes: &[AXNode]) -> bool {
-    shown_tabs(nodes).any(|tab| {
-        !tab_is_selected(tab)
-            && tab
-                .frame
-                .is_some_and(|[_, _, width, _]| width < NARROWEST_TAB + 1.0)
-    })
+    let tabs = shown_tabs(nodes);
+    let limit = NARROWEST_TAB + NARROWEST_TAB / tabs.len().max(1) as f64 + 1.0;
+    tabs.iter()
+        .any(|tab| !tab_is_selected(tab) && tab.frame.is_some_and(|[_, _, width, _]| width < limit))
 }
 
-/// Whether a tab opened next to the selected one will be shown: the selected
-/// tab is, and so is one after it.
-fn tab_beside_selected_will_show(nodes: &[AXNode]) -> bool {
-    shown_tabs(nodes)
-        .skip_while(|tab| !tab_is_selected(tab))
-        .nth(1)
-        .is_some()
+/// The selected tab, when a tab opened next to it will be shown: it is shown
+/// itself, and so is one after it.
+fn selected_tab_with_room_beside(nodes: &[AXNode]) -> Option<usize> {
+    let tabs = shown_tabs(nodes);
+    let place = tabs.iter().position(|tab| tab_is_selected(tab))?;
+    (place + 1 < tabs.len()).then(|| tabs[place].element_ptr)
 }
 
-fn shown_tabs(nodes: &[AXNode]) -> impl Iterator<Item = &AXNode> {
-    nodes
-        .iter()
-        .filter(|node| node.role == "AXRadioButton" && !node.in_web_content)
+fn shown_tabs(nodes: &[AXNode]) -> Vec<&AXNode> {
+    distinct_elements(
+        nodes.iter().enumerate().filter(|(_, node)| {
+            node.role == "AXRadioButton" && node.element_index.is_some() && !node.in_web_content
+        }),
+        is_same_element,
+    )
+    .into_iter()
+    .map(|(_, tab)| tab)
+    .collect()
 }
 
 /// Set while [`with_background_key_window`] runs: the browser window is key
@@ -850,13 +855,18 @@ fn press_may_have_landed(result: AXError) -> bool {
 
 /// A refusal after the New Tab press with no tab proven to be setup's own, so
 /// none is closed. `opened` is `true`, or `"unknown"` when no new tab was seen.
-fn unclosed_new_tab_refusal(message: String, opened: serde_json::Value) -> BrowserRefusal {
+fn unclosed_new_tab_refusal(
+    message: String,
+    opened: serde_json::Value,
+    foregrounded: bool,
+) -> BrowserRefusal {
     BrowserRefusal::new(BrowserRefusalCode::BrowserWrongTargetRefused, message).with_detail(
         serde_json::json!({
             "setup_side_effects": {
                 "opened_setup_page": opened,
                 "closed_setup_page": false,
                 "enabled_remote_debugging": false,
+                "foregrounded_window": foregrounded,
             }
         }),
     )
@@ -1890,10 +1900,13 @@ fn set_remote_debugging(
             // At the end of a full strip the new tab would be invisible, and so
             // could be neither proven nor closed. Next to the selected tab it
             // shows, but that menu item needs the browser in front.
+            // Turning the switch back off comes forward even from another Space:
+            // leaving it on would be worse.
             let crowded = tab_strip_is_crowded(&initial.nodes);
+            let beside = selected_tab_with_room_beside(&initial.nodes);
             if crowded
-                && (super::platform::guarded_attach_active()
-                    || !tab_beside_selected_will_show(&initial.nodes))
+                && (beside.is_none()
+                    || (desired_enabled && super::platform::guarded_attach_active()))
             {
                 release_actionable_nodes(&initial.nodes);
                 return Err(BrowserRefusal::new(
@@ -1912,6 +1925,15 @@ fn set_remote_debugging(
                     pid,
                     window_id,
                     &["Tab", "New Tab to the Right"],
+                    // The user may have changed tabs while the window came forward.
+                    || {
+                        let now = walk_window_controls(pid, window_id);
+                        let same = selected_tab_with_room_beside(&now.nodes)
+                            .zip(beside)
+                            .is_some_and(|(now, before)| is_same_element(now, before));
+                        release_actionable_nodes(&now.nodes);
+                        same
+                    },
                 ) {
                     release_actionable_nodes(&initial.nodes);
                     return Err(unclosed_new_tab_refusal(
@@ -1924,6 +1946,7 @@ fn set_remote_debugging(
                         } else {
                             false.into()
                         },
+                        true,
                     ));
                 }
                 kAXErrorSuccess
@@ -1946,6 +1969,7 @@ fn set_remote_debugging(
                     } else {
                         false.into()
                     },
+                    false,
                 ));
             }
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1978,9 +2002,21 @@ fn set_remote_debugging(
                 Err(unclosed_new_tab_refusal(
                     format!("{} {problem}", descriptor.product_name),
                     opened,
+                    crowded,
                 ))
             };
             let (tab, close_buttons) = match new_tab {
+                // A full strip can also show one of the user's tabs that was
+                // hidden before, so there the tab must be blank and active too.
+                NewTab::One { tab, .. }
+                    if crowded
+                        && !tab_shows_setup(&created.nodes, tab, is_same_element, descriptor) =>
+                {
+                    return unproven(
+                        "did not show the new tab as its active one",
+                        "unknown".into(),
+                    )
+                }
                 NewTab::One { tab, close_buttons } => (tab, close_buttons),
                 NewTab::Missing => {
                     return unproven(

@@ -270,9 +270,10 @@ fn await_web_content(
     false
 }
 
-fn is_chromium_browser(pid: i32) -> bool {
+/// `false` also for an app whose identity cannot be read (yet).
+fn is_known_other_app(pid: i32) -> bool {
     crate::apps::bundle_id_for_pid(pid)
-        .is_some_and(|bundle| crate::tools::is_chromium_identity(&bundle))
+        .is_some_and(|bundle| !crate::tools::is_chromium_identity(&bundle))
 }
 
 /// # Safety
@@ -296,7 +297,7 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
         Attempt::Run { prior_timeouts } => prior_timeouts,
     };
     let opt_in = enable_chromium_accessibility(app_element);
-    let outcome = if opt_in == AccessibilityOptIn::ByRole && !is_chromium_browser(pid) {
+    let outcome = if opt_in == AccessibilityOptIn::ByRole && is_known_other_app(pid) {
         // Any app can give that answer, so there may be no web tree to wait
         // for. Settled all the same: another write would restart Chromium's
         // timer, and the role read above goes on.
