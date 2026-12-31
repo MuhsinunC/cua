@@ -584,22 +584,29 @@ fn only_selected_tab(
     }
 }
 
-/// What the window's one address field holds; empty for a blank tab.
-fn shown_address(nodes: &[AXNode], same_element: impl Fn(usize, usize) -> bool) -> Option<&str> {
+fn only_address_field(
+    nodes: &[AXNode],
+    same_element: impl Fn(usize, usize) -> bool,
+) -> Option<&AXNode> {
     let omniboxes = distinct_elements(
         nodes.iter().enumerate().filter(|(_, node)| {
             node.role == "AXTextField" && field_equals(node, "Address and search bar")
         }),
         same_element,
     );
-    let [(_, omnibox)] = omniboxes.as_slice() else {
-        return None;
-    };
-    // The walker reports an empty field's hint text as its value.
-    Some(if omnibox.value == omnibox.placeholder {
-        ""
-    } else {
-        omnibox.value.as_deref().unwrap_or_default().trim()
+    match omniboxes.as_slice() {
+        [(_, omnibox)] => Some(*omnibox),
+        _ => None,
+    }
+}
+
+/// Whether the window's one address field was read and is empty. The walker
+/// reports an empty field's hint text as its value.
+fn address_is_empty(nodes: &[AXNode]) -> bool {
+    only_address_field(nodes, is_same_element).is_some_and(|omnibox| {
+        omnibox.value.as_deref().is_some_and(|value| {
+            value.trim().is_empty() || Some(value) == omnibox.placeholder.as_deref()
+        })
     })
 }
 
@@ -616,8 +623,14 @@ fn tab_shows_setup(
     let Some(tab) = only_selected_tab(nodes, tab, &same_element) else {
         return false;
     };
-    let Some(address) = shown_address(nodes, same_element) else {
+    let Some(omnibox) = only_address_field(nodes, same_element) else {
         return false;
+    };
+    // The walker reports an empty field's hint text as its value.
+    let address = if omnibox.value == omnibox.placeholder {
+        ""
+    } else {
+        omnibox.value.as_deref().unwrap_or_default().trim()
     };
     let setup_page = address.eq_ignore_ascii_case(descriptor.setup_url)
         && descriptor
@@ -1991,8 +2004,7 @@ fn set_remote_debugging(
                     NewTab::Missing | NewTab::CutOff => false,
                     NewTab::One { tab, close_buttons } => {
                         only_selected_tab(&created.nodes, *tab, is_same_element).is_some()
-                            && (!crowded
-                                || shown_address(&created.nodes, is_same_element) == Some(""))
+                            && (!crowded || address_is_empty(&created.nodes))
                             && {
                                 let since = *selected_since.get_or_insert_with(Instant::now);
                                 !close_buttons.is_empty() || since.elapsed() >= CLOSE_BUTTON_GRACE
@@ -2023,7 +2035,7 @@ fn set_remote_debugging(
                 NewTab::One { tab, .. }
                     if crowded
                         && (only_selected_tab(&created.nodes, tab, is_same_element).is_none()
-                            || shown_address(&created.nodes, is_same_element) != Some("")) =>
+                            || !address_is_empty(&created.nodes)) =>
                 {
                     return unproven(
                         "did not show the new tab as its active one",
