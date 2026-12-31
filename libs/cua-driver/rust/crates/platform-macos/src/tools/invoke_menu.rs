@@ -807,7 +807,7 @@ const FRONT_ATTEMPTS: u32 = 3;
 
 /// [`focus_exact_window`], again when it does not hold: a restore of the prior
 /// app that was already under way can still take the front back.
-fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
+pub(crate) fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
     let mut result = Ok(());
     for _ in 0..FRONT_ATTEMPTS {
         result = focus_exact_window(pid, window_id);

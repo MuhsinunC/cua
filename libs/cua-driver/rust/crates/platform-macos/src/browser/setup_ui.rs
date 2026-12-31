@@ -2328,7 +2328,10 @@ fn set_remote_debugging(
                                     "return",
                                     &[],
                                 )?;
-                                std::thread::sleep(Duration::from_millis(100));
+                                // Chromium does not build a page that is
+                                // covered, so the front goes back only once
+                                // the checkbox is there.
+                                await_setup_checkbox(pid, window_id, descriptor, None);
                                 Ok(())
                             },
                         )
@@ -2375,8 +2378,10 @@ fn set_remote_debugging(
     }
 
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
-    let mut fallback_error = None;
+    let mut fronted_waits = 0;
+    let waiting_since = Instant::now();
     loop {
+        let mut fallback_error = None;
         let mut tree = walk_tree(pid, Some(window_id), None);
         if super::platform::guarded_attach_active()
             && !tree.nodes.iter().any(|node| node.role == "AXCheckBox")
@@ -2599,6 +2604,51 @@ fn set_remote_debugging(
                 )
             });
             return Err(handle.abort(pid, window_id, error));
+        }
+        // Another app can cover the window before the page or its new state is
+        // there, and a covered page never gets further.
+        if fronted_waits < FRONTED_WAITS
+            && waiting_since.elapsed() >= Duration::from_secs(1)
+            && !super::platform::guarded_attach_active()
+        {
+            fronted_waits += 1;
+            handle.foregrounded_window = true;
+            let wanted = handle.enable_attempted.then_some(desired_enabled);
+            let _ = crate::input::skylight::with_foreground_assist(pid, window_id, || {
+                crate::tools::invoke_menu::focus_exact_window_retrying(pid, window_id)
+                    .map_err(anyhow::Error::msg)?;
+                await_setup_checkbox(pid, window_id, descriptor, wanted);
+                Ok(())
+            });
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// How often one wait for the setup page brings its window forward.
+const FRONTED_WAITS: u32 = 2;
+
+/// Wait, at most four seconds, until the setup page shows its checkbox, in the
+/// `wanted` state if one is given. The caller holds the window in front.
+fn await_setup_checkbox(
+    pid: i32,
+    window_id: u32,
+    descriptor: &BrowserSetupDescriptor,
+    wanted: Option<bool>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let tree = walk_tree(pid, Some(window_id), None);
+        let ready = matches!(
+            exact_setup_checkbox(&tree, descriptor),
+            Ok(Some(checkbox)) if wanted.is_none_or(|wanted| {
+                unsafe { copy_binary_attr(checkbox as AXUIElementRef, "AXValue") } == Some(wanted)
+            })
+        );
+        release_actionable_nodes(&tree.nodes);
+        if ready || Instant::now() >= deadline {
+            return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
