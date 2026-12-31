@@ -17,9 +17,10 @@ use cua_driver_core::browser::{
 use cua_driver_core::security_prompt::PromptInput;
 
 use crate::ax::bindings::{
-    copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
-    focused_window_id_of_pid, kAXErrorActionUnsupported, kAXErrorInvalidUIElement, kAXErrorSuccess,
-    perform_action, set_bool_attr_true, set_string_attr, AXError, AXUIElementRef,
+    copy_binary_attr, copy_element_attr, copy_string_attr, element_screen_center,
+    focused_element_of_pid, focused_window_id_of_pid, kAXErrorActionUnsupported,
+    kAXErrorInvalidUIElement, kAXErrorSuccess, perform_action, set_bool_attr_true, set_string_attr,
+    AXError, AXUIElementCreateApplication, AXUIElementRef,
 };
 use crate::ax::tree::{
     walk_native_chrome_bounded, walk_tree, with_menus_collapsed, AXNode, TreeWalkResult,
@@ -48,10 +49,6 @@ fn field_equals(node: &AXNode, expected: &str) -> bool {
 /// Only that separator-delimited suffix is accepted, never a prefix or an
 /// arbitrary substring.
 fn tab_name_matches_title(node: &AXNode, title: &str) -> bool {
-    let title = title.trim();
-    if title.is_empty() {
-        return false;
-    }
     [
         node.title.as_deref(),
         node.value.as_deref(),
@@ -60,14 +57,19 @@ fn tab_name_matches_title(node: &AXNode, title: &str) -> bool {
     ]
     .into_iter()
     .flatten()
-    .map(str::trim)
-    .any(|name| {
-        name.eq_ignore_ascii_case(title)
-            || name
-                .get(..title.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(title))
-                && name[title.len()..].starts_with(" - ")
-    })
+    .any(|name| name_matches_title(name, title))
+}
+
+fn name_matches_title(name: &str, title: &str) -> bool {
+    let (name, title) = (name.trim(), title.trim());
+    if title.is_empty() {
+        return false;
+    }
+    name.eq_ignore_ascii_case(title)
+        || name
+            .get(..title.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(title))
+            && name[title.len()..].starts_with(" - ")
 }
 
 /// How long the omnibox may take to apply queued setup keystrokes.
@@ -453,6 +455,9 @@ enum NewTab {
         tab: usize,
         close_buttons: Vec<usize>,
     },
+    /// The new tab is the active one, but the tab strip is full and Chromium
+    /// leaves the tabs that do not fit out of its accessibility tree.
+    Hidden,
     Several,
 }
 
@@ -478,6 +483,12 @@ fn find_new_tab(
         &same_element,
     );
     match new_tabs.as_slice() {
+        [] if walk_is_complete(after)
+            && hidden_tab_shows_setup(&after.nodes, &same_element, descriptor)
+            && !hidden_tab_shows_setup(before, &same_element, descriptor) =>
+        {
+            NewTab::Hidden
+        }
         [] => NewTab::Missing,
         [_] if !walk_is_complete(after) => NewTab::CutOff,
         [(index, tab)] => NewTab::One {
@@ -559,9 +570,50 @@ fn tab_shows_setup(
     same_element: impl Fn(usize, usize) -> bool,
     descriptor: &BrowserSetupDescriptor,
 ) -> bool {
-    let Some(tab) = only_selected_tab(nodes, tab, &same_element) else {
-        return false;
-    };
+    only_selected_tab(nodes, tab, &same_element)
+        .is_some_and(|tab| active_page_is_setup(nodes, tab, &same_element, descriptor))
+}
+
+/// The same for an active tab that the tab strip does not show: no tab it does
+/// show is selected, and the window itself is named after the setup page or a
+/// blank tab.
+fn hidden_tab_shows_setup(
+    nodes: &[AXNode],
+    same_element: impl Fn(usize, usize) -> bool,
+    descriptor: &BrowserSetupDescriptor,
+) -> bool {
+    let mut tabs = nodes
+        .iter()
+        .filter(|node| node.role == "AXRadioButton")
+        .peekable();
+    tabs.peek().is_some()
+        && !tabs.any(tab_is_selected)
+        && only_window(nodes, &same_element)
+            .is_some_and(|window| active_page_is_setup(nodes, window, &same_element, descriptor))
+}
+
+fn only_window(nodes: &[AXNode], same_element: impl Fn(usize, usize) -> bool) -> Option<&AXNode> {
+    let windows = distinct_elements(
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.role == "AXWindow"),
+        same_element,
+    );
+    match windows.as_slice() {
+        [(_, window)] => Some(*window),
+        _ => None,
+    }
+}
+
+/// Whether the active page, named by `named` (its tab or its window), is the
+/// setup page or setup's blank tab.
+fn active_page_is_setup(
+    nodes: &[AXNode],
+    named: &AXNode,
+    same_element: impl Fn(usize, usize) -> bool,
+    descriptor: &BrowserSetupDescriptor,
+) -> bool {
     let omniboxes = distinct_elements(
         nodes.iter().enumerate().filter(|(_, node)| {
             node.role == "AXTextField" && field_equals(node, "Address and search bar")
@@ -581,8 +633,8 @@ fn tab_shows_setup(
         && descriptor
             .page_titles
             .iter()
-            .any(|title| tab_name_matches_title(tab, title));
-    let blank_tab = tab_name_matches_title(tab, "New Tab")
+            .any(|title| tab_name_matches_title(named, title));
+    let blank_tab = tab_name_matches_title(named, "New Tab")
         && descriptor
             .setup_url
             .get(..address.len())
@@ -599,10 +651,11 @@ enum CloseStep {
     Closed,
 }
 
-/// The next step towards closing `tab`, from one fresh walk.
+/// The next step towards closing `tab`, from one fresh walk. `None` is a tab
+/// that the full tab strip does not show.
 fn next_close_step(
     tree: &TreeWalkResult,
-    tab: usize,
+    tab: Option<usize>,
     close_sent: bool,
     same_element: impl Fn(usize, usize) -> bool,
     descriptor: &BrowserSetupDescriptor,
@@ -610,6 +663,23 @@ fn next_close_step(
     if !walk_is_complete(tree) {
         return CloseStep::Wait;
     }
+    let Some(tab) = tab else {
+        let shown = hidden_tab_shows_setup(&tree.nodes, &same_element, descriptor);
+        // Its absence is only provable by another page in its place.
+        let replaced = only_window(&tree.nodes, &same_element).is_some_and(|window| {
+            window.title.is_some()
+                && !descriptor
+                    .page_titles
+                    .iter()
+                    .chain([&"New Tab"])
+                    .any(|title| tab_name_matches_title(window, title))
+        });
+        return match close_sent {
+            false if shown => CloseStep::SendShortcut,
+            true if replaced => CloseStep::Closed,
+            _ => CloseStep::Wait,
+        };
+    };
     let index = tree.nodes.iter().position(|node| {
         node.role == "AXRadioButton"
             && node.element_index.is_some()
@@ -646,11 +716,12 @@ const CLOSE_BUTTON_GRACE: Duration = Duration::from_millis(300);
 const SETUP_TAB_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The tab setup opened. Its accessibility element is its identity: it did not
-/// exist before the New Tab press.
+/// exist before the New Tab press. `None` when the tab strip is too full to show
+/// the tab; then only the window's active page identifies it.
 struct SetupTab {
     pid: i32,
     window_id: u32,
-    element: usize,
+    element: Option<usize>,
     close_button: Option<usize>,
     /// A close went out, or may have. Never send another: a late first one
     /// would leave the second to close the next tab.
@@ -659,8 +730,8 @@ struct SetupTab {
 
 impl SetupTab {
     /// Retains both elements until drop.
-    fn new(pid: i32, window_id: u32, element: usize, close_button: Option<usize>) -> Self {
-        for element in [Some(element), close_button].into_iter().flatten() {
+    fn new(pid: i32, window_id: u32, element: Option<usize>, close_button: Option<usize>) -> Self {
+        for element in [element, close_button].into_iter().flatten() {
             unsafe { CFRetain(element as CFTypeRef) };
         }
         Self {
@@ -764,7 +835,7 @@ impl SetupTab {
         }
         // The last read before the keys: the user may have switched tabs, or
         // closed this one, since the walk.
-        if !self.is_selected_now() {
+        if !self.is_selected_now(descriptor) {
             return false;
         }
         self.close_sent = true;
@@ -780,10 +851,20 @@ impl SetupTab {
         }
     }
 
-    /// `tab_is_selected`, read from the live element. A tab that cannot be read
-    /// is not proven selected.
-    fn is_selected_now(&self) -> bool {
-        let element = self.element as AXUIElementRef;
+    /// `tab_is_selected`, read from the live element, or the live title of the
+    /// key window for a tab the strip does not show. A tab that cannot be read is
+    /// not proven selected.
+    fn is_selected_now(&self, descriptor: &BrowserSetupDescriptor) -> bool {
+        let Some(element) = self.element else {
+            return key_window_title(self.pid).is_some_and(|name| {
+                descriptor
+                    .page_titles
+                    .iter()
+                    .chain([&"New Tab"])
+                    .any(|title| name_matches_title(&name, title))
+            });
+        };
+        let element = element as AXUIElementRef;
         unsafe {
             copy_binary_attr(element, "AXSelected").or_else(|| copy_binary_attr(element, "AXValue"))
                 == Some(true)
@@ -802,12 +883,24 @@ impl SetupTab {
 
 impl Drop for SetupTab {
     fn drop(&mut self) {
-        for element in [Some(self.element), self.close_button]
-            .into_iter()
-            .flatten()
-        {
+        for element in [self.element, self.close_button].into_iter().flatten() {
             unsafe { CFRelease(element as CFTypeRef) };
         }
+    }
+}
+
+fn key_window_title(pid: i32) -> Option<String> {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        let window = copy_element_attr(app, "AXFocusedWindow");
+        CFRelease(app as CFTypeRef);
+        let window = window?;
+        let title = copy_string_attr(window, "AXTitle");
+        CFRelease(window as CFTypeRef);
+        title
     }
 }
 
@@ -1896,6 +1989,11 @@ fn set_remote_debugging(
                             !close_buttons.is_empty() || since.elapsed() >= CLOSE_BUTTON_GRACE
                         }
                     }
+                    // A tab that does fit can show up a moment later.
+                    NewTab::Hidden => {
+                        selected_since.get_or_insert_with(Instant::now).elapsed()
+                            >= CLOSE_BUTTON_GRACE
+                    }
                     NewTab::Several => true,
                 };
                 if settled || Instant::now() >= deadline {
@@ -1913,7 +2011,8 @@ fn set_remote_debugging(
                 ))
             };
             let (tab, close_buttons) = match new_tab {
-                NewTab::One { tab, close_buttons } => (tab, close_buttons),
+                NewTab::One { tab, close_buttons } => (Some(tab), close_buttons),
+                NewTab::Hidden => (None, Vec::new()),
                 NewTab::Missing => {
                     return unproven(
                         "did not expose exactly one newly created tab",
@@ -1951,7 +2050,9 @@ fn set_remote_debugging(
                 ));
             }
             // The address field setup is about to use belongs to the selected tab.
-            if only_selected_tab(&created.nodes, tab, is_same_element).is_none() {
+            if tab.is_some_and(|tab| {
+                only_selected_tab(&created.nodes, tab, is_same_element).is_none()
+            }) {
                 release_actionable_nodes(&created.nodes);
                 return Err(handle.abort(
                     pid,
@@ -3379,11 +3480,11 @@ mod tests {
             );
             for close_sent in [false, true] {
                 assert_eq!(
-                    next_close_step(&after, 20, close_sent, |l, r| l == r, chrome()),
+                    next_close_step(&after, Some(20), close_sent, |l, r| l == r, chrome()),
                     CloseStep::Wait
                 );
                 assert_eq!(
-                    next_close_step(&after, 99, close_sent, |l, r| l == r, chrome()),
+                    next_close_step(&after, Some(99), close_sent, |l, r| l == r, chrome()),
                     CloseStep::Wait
                 );
             }
@@ -3467,7 +3568,7 @@ mod tests {
     }
 
     fn close_step(tree: &TreeWalkResult, close_sent: bool) -> CloseStep {
-        next_close_step(tree, 20, close_sent, |l, r| l == r, chrome())
+        next_close_step(tree, Some(20), close_sent, |l, r| l == r, chrome())
     }
 
     #[test]
