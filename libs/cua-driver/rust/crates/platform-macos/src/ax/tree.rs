@@ -310,9 +310,10 @@ fn walk_tree_with_web_content(
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
             // asks for it. Without this, the first walk of such an app returns an
-            // empty/title-bar-only tree (#1616). Flip the enablement attribute,
-            // then — only when the flip actually took and only the first time we
-            // see this process lifetime — let the asynchronously-built tree settle
+            // empty/title-bar-only tree (#1616). Read the app's role and flip the
+            // enablement attribute, then — only when the flip took, or a Chromium
+            // browser answered in its own way, and only the first time we see
+            // this process lifetime — let the asynchronously-built tree settle
             // before we read it. Native Cocoa apps reject the attribute, so they
             // pay no settle cost. This relies on the MAX_ELEMENTS node cap to keep
             // the now-materialized (potentially large) tree bounded. An app that

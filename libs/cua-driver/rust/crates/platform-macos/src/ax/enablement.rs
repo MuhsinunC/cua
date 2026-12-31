@@ -10,6 +10,12 @@
 //! see [`super::bindings::enable_chromium_accessibility`]) and waits for the
 //! asynchronously-built tree to appear before it is read.
 //!
+//! Google Chrome 159 accepts neither attribute by its answers. Reading the
+//! application's role turns its tree on, so every call does that first. Writing
+//! `AXEnhancedUserInterface` starts a two-second wait inside Chrome that each
+//! repeat starts again: written on every walk, it kept the tree away for good.
+//! So for Chrome it is written once and only the role is read again.
+//!
 //! The "already enabled" cache is keyed by the observed process lifetime
 //! (pid + kernel start time), not by the numeric pid alone: pids are recycled,
 //! and a relaunched Electron app must not inherit a stale "enabled" decision
@@ -22,8 +28,8 @@ use std::time::{Duration, Instant};
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use super::bindings::{
-    copy_children, copy_string_attr, enable_chromium_accessibility, AXUIElementRef,
-    AccessibilityOptIn,
+    copy_children, copy_string_attr, enable_chromium_accessibility, kAXErrorCannotComplete,
+    read_application_role, AXUIElementRef, AccessibilityOptIn,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -132,19 +138,19 @@ fn wait_outcome(
 ) -> Option<Wait> {
     match opt_in {
         AccessibilityOptIn::NotAccepted => None,
-        // Chrome builds its web tree asynchronously after either opt-in, so
-        // both wait for it. Returning at once for `AXEnhancedUserInterface`
+        // Chrome builds its web tree asynchronously after every opt-in, so all
+        // of them wait for it. Returning at once for `AXEnhancedUserInterface`
         // let the first read return browser chrome only (CUA-1766).
-        AccessibilityOptIn::EnhancedUserInterface | AccessibilityOptIn::ManualAccessibility => {
-            Some(if await_tree() {
-                Wait::Complete
-            } else {
-                Wait::TimedOut {
-                    attempts: prior_timeouts + 1,
-                    attempted_at,
-                }
-            })
-        }
+        AccessibilityOptIn::EnhancedUserInterface
+        | AccessibilityOptIn::ManualAccessibility
+        | AccessibilityOptIn::ByRole => Some(if await_tree() {
+            Wait::Complete
+        } else {
+            Wait::TimedOut {
+                attempts: prior_timeouts + 1,
+                attempted_at,
+            }
+        }),
     }
 }
 
@@ -264,10 +270,21 @@ fn await_web_content(
     false
 }
 
+fn is_chromium_browser(pid: i32) -> bool {
+    crate::apps::bundle_id_for_pid(pid)
+        .is_some_and(|bundle| crate::tools::is_chromium_identity(&bundle))
+}
+
 /// # Safety
 ///
 /// `app_element` must be a valid application `AXUIElementRef` for `pid`.
 pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) {
+    // Also when the wait below is skipped: a browser whose tree came late, or
+    // went away, gets it back without paying the wait again. An app that does
+    // not answer this in time would not answer the writes either.
+    if read_application_role(app_element) == kAXErrorCannotComplete {
+        return;
+    }
     let stamp = process_start_stamp(pid);
     let cached = ENABLEMENT_STATE
         .lock()
@@ -278,20 +295,24 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
         Attempt::Skip => return,
         Attempt::Run { prior_timeouts } => prior_timeouts,
     };
-    let outcome = wait_outcome(
-        enable_chromium_accessibility(app_element),
-        prior_timeouts,
-        attempted_at,
-        || {
-            await_web_content(
-                || probe_web_content(app_element),
-                || {
+    let opt_in = match enable_chromium_accessibility(app_element) {
+        // Another kind of app with that answer has no web tree to wait for.
+        AccessibilityOptIn::ByRole if !is_chromium_browser(pid) => AccessibilityOptIn::NotAccepted,
+        opt_in => opt_in,
+    };
+    let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, || {
+        await_web_content(
+            || probe_web_content(app_element),
+            || {
+                if opt_in == AccessibilityOptIn::ByRole {
+                    read_application_role(app_element);
+                } else {
                     enable_chromium_accessibility(app_element);
-                },
-                pump_for,
-            )
-        },
-    );
+                }
+            },
+            pump_for,
+        )
+    });
     if let (Some(stamp), Some(wait)) = (stamp, outcome) {
         if let Ok(mut state) = ENABLEMENT_STATE.lock() {
             state.insert(pid, ProcessEnablement { stamp, wait });
@@ -391,11 +412,12 @@ mod tests {
     }
 
     #[test]
-    fn both_chromium_opt_ins_wait_for_web_content_and_others_do_not() {
+    fn all_chromium_opt_ins_wait_for_web_content_and_others_do_not() {
         let now = Instant::now();
         for opt_in in [
             AccessibilityOptIn::EnhancedUserInterface,
             AccessibilityOptIn::ManualAccessibility,
+            AccessibilityOptIn::ByRole,
         ] {
             let polls = Cell::new(0u32);
             let ready = wait_outcome(opt_in, 0, now, || {

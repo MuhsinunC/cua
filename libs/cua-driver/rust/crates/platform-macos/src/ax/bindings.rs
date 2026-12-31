@@ -826,7 +826,28 @@ pub unsafe fn set_bool_attr_true(element: AXUIElementRef, attr_name: &str) -> AX
 pub enum AccessibilityOptIn {
     ManualAccessibility,
     EnhancedUserInterface,
+    /// The app answered `kAXErrorNotImplemented` to `AXEnhancedUserInterface`.
+    /// Google Chrome 159 does, and acts on it anyway, about two seconds later;
+    /// every repeat starts those two seconds again. Never write it twice: the
+    /// role read ([`read_application_role`]) is what brings the web tree up.
+    ByRole,
     NotAccepted,
+}
+
+/// Read the application's role. Google Chrome turns its web tree on within a
+/// second of it (0.7 to 0.9 s on Chrome 159), and repeating it does no harm.
+///
+/// # Safety
+///
+/// `app_element` must be a valid, live application `AXUIElementRef`.
+pub unsafe fn read_application_role(app_element: AXUIElementRef) -> AXError {
+    let attr = CFStr::new("AXRole");
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyAttributeValue(app_element, attr.as_concrete_TypeRef(), &mut value);
+    if !value.is_null() {
+        CFRelease(value);
+    }
+    err
 }
 
 /// Signal to a Chromium/Electron application root that a real assistive client
@@ -837,33 +858,30 @@ pub enum AccessibilityOptIn {
 /// builds expose instead (the modern attribute returns
 /// `kAXErrorAttributeUnsupported` on those builds).
 ///
-/// Google Chrome 159 supports neither by its answers, but acts on two things:
-/// - Reading the application's role turns its web tree on within a second, and
-///   reading it again does no harm. So the role is read first.
-/// - It answers `kAXErrorNotImplemented` to `AXEnhancedUserInterface` and still
-///   turns the tree on about two seconds later. Every repeat starts those two
-///   seconds again, so a caller that took the answer for a refusal and asked on
-///   every walk kept the tree away for good. That answer counts as accepted:
-///   the caller then asks once and waits.
-///
 /// # Safety
 ///
 /// `app_element` must be a valid, live application `AXUIElementRef`.
 pub unsafe fn enable_chromium_accessibility(app_element: AXUIElementRef) -> AccessibilityOptIn {
-    let _ = copy_string_attr(app_element, "AXRole");
     let manual = set_bool_attr_true(app_element, "AXManualAccessibility");
-    if manual == kAXErrorSuccess {
-        return AccessibilityOptIn::ManualAccessibility;
-    }
+    // A transient error (e.g. timeout / app busy) rather than a hard "this app
+    // has no such attribute": don't bother with the legacy fallback, and don't
+    // claim enablement happened.
     if manual != kAXErrorAttributeUnsupported {
-        // A transient error (e.g. timeout / app busy) rather than a hard
-        // "this app has no such attribute" — don't bother with the legacy
-        // fallback, and don't claim enablement happened.
-        return AccessibilityOptIn::NotAccepted;
+        return opt_in_from_answers(manual, None);
     }
     let legacy = set_bool_attr_true(app_element, "AXEnhancedUserInterface");
-    if legacy == kAXErrorSuccess || legacy == kAXErrorNotImplemented {
+    opt_in_from_answers(manual, Some(legacy))
+}
+
+/// What the app's answers to the two attribute writes mean. `legacy` is `None`
+/// when only the modern attribute was written.
+fn opt_in_from_answers(manual: AXError, legacy: Option<AXError>) -> AccessibilityOptIn {
+    if manual == kAXErrorSuccess {
+        AccessibilityOptIn::ManualAccessibility
+    } else if legacy == Some(kAXErrorSuccess) {
         AccessibilityOptIn::EnhancedUserInterface
+    } else if legacy == Some(kAXErrorNotImplemented) {
+        AccessibilityOptIn::ByRole
     } else {
         AccessibilityOptIn::NotAccepted
     }
