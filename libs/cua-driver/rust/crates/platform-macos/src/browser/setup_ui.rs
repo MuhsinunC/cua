@@ -1566,6 +1566,26 @@ impl SetupUiHandle {
         ) {
             return true;
         }
+        if !allow_input || super::platform::guarded_attach_active() {
+            return self.untick_remote_debugging(pid, window_id, allow_input);
+        }
+        // A covered page can still show the state from before the press, and
+        // that "off" would pass for a finished rollback.
+        self.foregrounded_window = true;
+        let mut done = None;
+        let _ = crate::tools::invoke_menu::with_exact_window_in_front(pid, window_id, || {
+            std::thread::sleep(PAGE_REFRESH);
+            done = Some(self.untick_remote_debugging(pid, window_id, allow_input));
+            Ok(())
+        });
+        // Not in front, so an "off" is no proof here; still try to untick it.
+        done.unwrap_or_else(|| {
+            self.untick_remote_debugging(pid, window_id, allow_input);
+            false
+        })
+    }
+
+    fn untick_remote_debugging(&mut self, pid: i32, window_id: u32, allow_input: bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut pressed_rollback = false;
         let mut trusted_fallback_attempted = false;
@@ -2331,7 +2351,11 @@ fn set_remote_debugging(
                                 // Chromium does not build a page that is
                                 // covered, so the front goes back only once
                                 // the checkbox is there.
-                                await_setup_checkbox(pid, window_id, descriptor, None);
+                                if super::platform::guarded_attach_active() {
+                                    std::thread::sleep(Duration::from_millis(100));
+                                } else {
+                                    await_setup_checkbox(pid, window_id, descriptor, None);
+                                }
                                 Ok(())
                             },
                         )
@@ -2377,7 +2401,7 @@ fn set_remote_debugging(
         release_actionable_nodes(&initial.nodes);
     }
 
-    let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+    let mut deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
     let mut fronted_waits = 0;
     let waiting_since = Instant::now();
     loop {
@@ -2427,6 +2451,10 @@ fn set_remote_debugging(
                                     "the exact remote-debugging checkbox became stale before AXPress",
                                 )));
                             }
+                            // Its new state needs time, and front turns, of its
+                            // own. This happens once, so the wait stays bounded.
+                            deadline = deadline.max(Instant::now() + Duration::from_secs(6));
+                            fronted_waits = 0;
                             continue;
                         }
 
@@ -2614,9 +2642,7 @@ fn set_remote_debugging(
             fronted_waits += 1;
             handle.foregrounded_window = true;
             let wanted = handle.enable_attempted.then_some(desired_enabled);
-            let _ = crate::input::skylight::with_foreground_assist(pid, window_id, || {
-                crate::tools::invoke_menu::focus_exact_window_retrying(pid, window_id)
-                    .map_err(anyhow::Error::msg)?;
+            let _ = crate::tools::invoke_menu::with_exact_window_in_front(pid, window_id, || {
                 await_setup_checkbox(pid, window_id, descriptor, wanted);
                 Ok(())
             });
@@ -2625,6 +2651,9 @@ fn set_remote_debugging(
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// How long a page that was covered gets to show its current state.
+const PAGE_REFRESH: Duration = Duration::from_millis(700);
 
 /// How often one wait for the setup page brings its window forward.
 const FRONTED_WAITS: u32 = 2;

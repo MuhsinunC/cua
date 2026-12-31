@@ -758,15 +758,7 @@ pub(crate) fn press_menu_item_in_front(
         .map(|title| (*title).to_owned())
         .collect::<Vec<_>>();
     let mut may_have_pressed = false;
-    // The assist below gives the front back to another app, but not to another
-    // window of this one.
-    let prior_window = (crate::apps::frontmost_pid() == Some(pid))
-        .then(|| crate::ax::bindings::focused_window_id_of_pid(pid))
-        .flatten()
-        .map(|window| window.own)
-        .filter(|prior| *prior != window_id);
-    let result = crate::input::skylight::with_foreground_assist(pid, window_id, || {
-        focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
+    with_exact_window_in_front(pid, window_id, || {
         if !still_wanted() {
             anyhow::bail!("the window changed while it came forward");
         }
@@ -789,17 +781,38 @@ pub(crate) fn press_menu_item_in_front(
                 "the approved window did not become key: {error:?}"
             )),
         }
+    })
+    .map_err(|error| FrontPressError {
+        message: error.to_string(),
+        may_have_pressed,
+    })
+}
+
+/// Run `body` with this exact window raised, key and in front, then give the
+/// front back to the app, or the window of this app, that had it.
+pub(crate) fn with_exact_window_in_front(
+    pid: i32,
+    window_id: u32,
+    body: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    // The assist gives the front back to another app, but not to another window
+    // of this one.
+    let prior_window = (crate::apps::frontmost_pid() == Some(pid))
+        .then(|| crate::ax::bindings::focused_window_id_of_pid(pid))
+        .flatten()
+        .map(|window| window.own)
+        .filter(|prior| *prior != window_id);
+    let result = crate::input::skylight::with_foreground_assist(pid, window_id, || {
+        focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
+        body()
     });
     if let Some(prior) = prior_window {
-        // The menu acts on whichever window is key when the app handles the
+        // A menu acts on whichever window is key when the app handles the
         // press, which can be after it answered.
         std::thread::sleep(Duration::from_millis(200));
         let _ = focus_exact_window(pid, prior);
     }
-    result.map(|_| ()).map_err(|error| FrontPressError {
-        message: error.to_string(),
-        may_have_pressed,
-    })
+    result.map(|_| ())
 }
 
 /// How often [`focus_exact_window_retrying`] tries.
@@ -807,7 +820,7 @@ const FRONT_ATTEMPTS: u32 = 3;
 
 /// [`focus_exact_window`], again when it does not hold: a restore of the prior
 /// app that was already under way can still take the front back.
-pub(crate) fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
+fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
     let mut result = Ok(());
     for _ in 0..FRONT_ATTEMPTS {
         result = focus_exact_window(pid, window_id);
