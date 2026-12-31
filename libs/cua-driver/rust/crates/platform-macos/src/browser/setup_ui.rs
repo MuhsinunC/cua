@@ -2672,7 +2672,7 @@ fn await_setup_checkbox(
         let ready = matches!(
             exact_setup_checkbox(&tree, descriptor),
             Ok(Some(checkbox)) if wanted.is_none_or(|wanted| {
-                unsafe { copy_binary_attr(checkbox as AXUIElementRef, "AXValue") } == Some(wanted)
+                (unsafe { copy_binary_attr(checkbox as AXUIElementRef, "AXValue") }) == Some(wanted)
             })
         );
         release_actionable_nodes(&tree.nodes);
