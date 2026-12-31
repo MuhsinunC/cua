@@ -1677,8 +1677,9 @@ impl SetupUiHandle {
                                 continue;
                             }
                         }
-                        Ok(Some(_)) | Ok(None) => None,
-                        Err(_) => Some(false),
+                        // A look that failed proves nothing; the checkbox
+                        // itself can still show up before the deadline.
+                        Ok(Some(_)) | Ok(None) | Err(_) => None,
                     }
                 }
                 Err(_) => Some(false),
@@ -2374,6 +2375,7 @@ fn set_remote_debugging(
     }
 
     let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+    let mut fallback_error = None;
     loop {
         let mut tree = walk_tree(pid, Some(window_id), None);
         if super::platform::guarded_attach_active()
@@ -2569,6 +2571,13 @@ fn set_remote_debugging(
                     continue;
                 }
                 Ok(Some(_)) | Ok(None) => release_actionable_nodes(&tree.nodes),
+                // The fallback only looked. The page can expose its checkbox a
+                // moment after its address and title, so that is no reason to
+                // stop waiting for it, unless a click went out already.
+                Err(error) if handle.pixel_checkbox.is_none() => {
+                    release_actionable_nodes(&tree.nodes);
+                    fallback_error = Some(error);
+                }
                 Err(error) => {
                     release_actionable_nodes(&tree.nodes);
                     return Err(handle.abort(pid, window_id, error));
@@ -2580,17 +2589,16 @@ fn set_remote_debugging(
             }
         }
         if Instant::now() >= deadline {
-            return Err(handle.abort(
-                pid,
-                window_id,
+            let error = fallback_error.unwrap_or_else(|| {
                 BrowserRefusal::new(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
                     format!(
                         "the exact {} remote-debugging setup page did not become ready",
                         descriptor.product_name
                     ),
-                ),
-            ));
+                )
+            });
+            return Err(handle.abort(pid, window_id, error));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
