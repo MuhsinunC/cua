@@ -295,24 +295,27 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
         Attempt::Skip => return,
         Attempt::Run { prior_timeouts } => prior_timeouts,
     };
-    let opt_in = match enable_chromium_accessibility(app_element) {
-        // Another kind of app with that answer has no web tree to wait for.
-        AccessibilityOptIn::ByRole if !is_chromium_browser(pid) => AccessibilityOptIn::NotAccepted,
-        opt_in => opt_in,
+    let opt_in = enable_chromium_accessibility(app_element);
+    let outcome = if opt_in == AccessibilityOptIn::ByRole && !is_chromium_browser(pid) {
+        // Any app can give that answer, so there may be no web tree to wait
+        // for. Settled all the same: another write would restart Chromium's
+        // timer, and the role read above goes on.
+        Some(Wait::Complete)
+    } else {
+        wait_outcome(opt_in, prior_timeouts, attempted_at, || {
+            await_web_content(
+                || probe_web_content(app_element),
+                || {
+                    if opt_in == AccessibilityOptIn::ByRole {
+                        read_application_role(app_element);
+                    } else {
+                        enable_chromium_accessibility(app_element);
+                    }
+                },
+                pump_for,
+            )
+        })
     };
-    let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, || {
-        await_web_content(
-            || probe_web_content(app_element),
-            || {
-                if opt_in == AccessibilityOptIn::ByRole {
-                    read_application_role(app_element);
-                } else {
-                    enable_chromium_accessibility(app_element);
-                }
-            },
-            pump_for,
-        )
-    });
     if let (Some(stamp), Some(wait)) = (stamp, outcome) {
         if let Ok(mut state) = ENABLEMENT_STATE.lock() {
             state.insert(pid, ProcessEnablement { stamp, wait });

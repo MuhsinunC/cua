@@ -727,6 +727,31 @@ unsafe fn invoke_path_in_background(
     result
 }
 
+/// Press a menu item for one exact window, with its app in front for just that
+/// long: some items are enabled only then. No menu opens.
+pub(crate) fn press_menu_item_in_front(
+    pid: i32,
+    window_id: u32,
+    path: &[&str],
+) -> anyhow::Result<()> {
+    let path = path
+        .iter()
+        .map(|title| (*title).to_owned())
+        .collect::<Vec<_>>();
+    crate::input::skylight::with_foreground_assist(pid, window_id, || {
+        unsafe { invoke_path_in_background(pid, window_id, &path, &PressAdmission::default()) }
+            .map(|_| ())
+            .map_err(|error| match error {
+                BackgroundPressError::Disabled { message, .. }
+                | BackgroundPressError::Other(message) => anyhow::anyhow!(message),
+                error @ BackgroundPressError::UnboundWindow { .. } => {
+                    anyhow::anyhow!("the approved window did not become key: {error:?}")
+                }
+            })
+    })
+    .map(|_| ())
+}
+
 /// The file behind a document window (its `AXDocument` URL), if any.
 fn document_path_of_window(pid: i32, window_id: u32) -> Option<std::path::PathBuf> {
     unsafe {

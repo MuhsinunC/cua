@@ -417,6 +417,36 @@ fn new_tab_button(
     })
 }
 
+/// The width in points of Chromium's narrowest tab. Tabs shrink to this before
+/// the strip is full; after that, Chromium leaves the tabs that do not fit out
+/// of its accessibility tree.
+const NARROWEST_TAB: f64 = 32.0;
+
+/// Whether one more tab at the end of the strip might not be shown.
+fn tab_strip_is_crowded(nodes: &[AXNode]) -> bool {
+    shown_tabs(nodes).any(|tab| {
+        !tab_is_selected(tab)
+            && tab
+                .frame
+                .is_some_and(|[_, _, width, _]| width < NARROWEST_TAB + 1.0)
+    })
+}
+
+/// Whether a tab opened next to the selected one will be shown: the selected
+/// tab is, and so is one after it.
+fn tab_beside_selected_will_show(nodes: &[AXNode]) -> bool {
+    shown_tabs(nodes)
+        .skip_while(|tab| !tab_is_selected(tab))
+        .nth(1)
+        .is_some()
+}
+
+fn shown_tabs(nodes: &[AXNode]) -> impl Iterator<Item = &AXNode> {
+    nodes
+        .iter()
+        .filter(|node| node.role == "AXRadioButton" && !node.in_web_content)
+}
+
 /// Set while [`with_background_key_window`] runs: the browser window is key
 /// inside the browser on purpose, so the self-activation guard must not hand
 /// key focus back to the user's window in the middle of it.
@@ -1857,9 +1887,43 @@ fn set_remote_debugging(
                     return Err(error);
                 }
             };
+            // At the end of a full strip the new tab would be invisible, and so
+            // could be neither proven nor closed. Next to the selected tab it
+            // shows, but that menu item needs the browser in front.
+            let crowded = tab_strip_is_crowded(&initial.nodes);
+            if crowded
+                && (super::platform::guarded_attach_active()
+                    || !tab_beside_selected_will_show(&initial.nodes))
+            {
+                release_actionable_nodes(&initial.nodes);
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!(
+                        "the approved {} window has more tabs than its tab strip can show, so no setup tab was opened; \
+                         bring the window to the current Space and select one of its first tabs, or close some tabs",
+                        descriptor.product_name
+                    ),
+                ));
+            }
             // Under the guarded background attach, the window is made key inside
             // Chrome first, so the New Tab action has no reason to activate it.
-            let pressed = if super::platform::guarded_attach_active() {
+            let pressed = if crowded {
+                if let Err(error) = crate::tools::invoke_menu::press_menu_item_in_front(
+                    pid,
+                    window_id,
+                    &["Tab", "New Tab to the Right"],
+                ) {
+                    release_actionable_nodes(&initial.nodes);
+                    return Err(unclosed_new_tab_refusal(
+                        format!(
+                            "could not open a tab next to the selected one in {}: {error}",
+                            descriptor.product_name
+                        ),
+                        "unknown".into(),
+                    ));
+                }
+                kAXErrorSuccess
+            } else if super::platform::guarded_attach_active() {
                 with_background_key_window(pid, window_id, || unsafe {
                     perform_action(new_tab as AXUIElementRef, "AXPress")
                 })
@@ -1936,6 +2000,7 @@ fn set_remote_debugging(
             };
             let setup_tab = SetupTab::new(pid, window_id, tab, close_button);
             let mut handle = SetupUiHandle::new(pid, window_id, descriptor, Some(setup_tab), claim);
+            handle.foregrounded_window = crowded;
             if close_buttons.len() > 1 {
                 release_actionable_nodes(&created.nodes);
                 return Err(handle.abort(
