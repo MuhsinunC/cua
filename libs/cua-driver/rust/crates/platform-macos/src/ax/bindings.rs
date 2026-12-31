@@ -837,10 +837,20 @@ pub enum AccessibilityOptIn {
 /// builds expose instead (the modern attribute returns
 /// `kAXErrorAttributeUnsupported` on those builds).
 ///
+/// Google Chrome 159 supports neither by its answers, but acts on two things:
+/// - Reading the application's role turns its web tree on within a second, and
+///   reading it again does no harm. So the role is read first.
+/// - It answers `kAXErrorNotImplemented` to `AXEnhancedUserInterface` and still
+///   turns the tree on about two seconds later. Every repeat starts those two
+///   seconds again, so a caller that took the answer for a refusal and asked on
+///   every walk kept the tree away for good. That answer counts as accepted:
+///   the caller then asks once and waits.
+///
 /// # Safety
 ///
 /// `app_element` must be a valid, live application `AXUIElementRef`.
 pub unsafe fn enable_chromium_accessibility(app_element: AXUIElementRef) -> AccessibilityOptIn {
+    let _ = copy_string_attr(app_element, "AXRole");
     let manual = set_bool_attr_true(app_element, "AXManualAccessibility");
     if manual == kAXErrorSuccess {
         return AccessibilityOptIn::ManualAccessibility;
@@ -851,7 +861,8 @@ pub unsafe fn enable_chromium_accessibility(app_element: AXUIElementRef) -> Acce
         // fallback, and don't claim enablement happened.
         return AccessibilityOptIn::NotAccepted;
     }
-    if set_bool_attr_true(app_element, "AXEnhancedUserInterface") == kAXErrorSuccess {
+    let legacy = set_bool_attr_true(app_element, "AXEnhancedUserInterface");
+    if legacy == kAXErrorSuccess || legacy == kAXErrorNotImplemented {
         AccessibilityOptIn::EnhancedUserInterface
     } else {
         AccessibilityOptIn::NotAccepted
