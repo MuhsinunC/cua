@@ -1916,10 +1916,14 @@ fn set_remote_debugging(
                     release_actionable_nodes(&initial.nodes);
                     return Err(unclosed_new_tab_refusal(
                         format!(
-                            "could not open a tab next to the selected one in {}: {error}",
-                            descriptor.product_name
+                            "could not open a tab next to the selected one in {}: {}",
+                            descriptor.product_name, error.message
                         ),
-                        "unknown".into(),
+                        if error.may_have_pressed {
+                            "unknown".into()
+                        } else {
+                            false.into()
+                        },
                     ));
                 }
                 kAXErrorSuccess

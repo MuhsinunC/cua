@@ -727,6 +727,13 @@ unsafe fn invoke_path_in_background(
     result
 }
 
+/// Why [`press_menu_item_in_front`] failed, and whether the item may have been
+/// pressed all the same.
+pub(crate) struct FrontPressError {
+    pub message: String,
+    pub may_have_pressed: bool,
+}
+
 /// Press a menu item for one exact window, with its app in front for just that
 /// long: some items are enabled only then. The menu opens only when the item
 /// still reads as disabled, because opening makes the app validate it again.
@@ -734,13 +741,14 @@ pub(crate) fn press_menu_item_in_front(
     pid: i32,
     window_id: u32,
     path: &[&str],
-) -> anyhow::Result<()> {
+) -> Result<(), FrontPressError> {
     let path = path
         .iter()
         .map(|title| (*title).to_owned())
         .collect::<Vec<_>>();
+    let mut may_have_pressed = false;
     crate::input::skylight::with_foreground_assist(pid, window_id, || {
-        focus_exact_window(pid, window_id).map_err(anyhow::Error::msg)?;
+        focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
         let pressed =
             unsafe { invoke_path_in_background(pid, window_id, &path, &PressAdmission::default()) };
         match pressed {
@@ -748,17 +756,32 @@ pub(crate) fn press_menu_item_in_front(
             Err(BackgroundPressError::Disabled { .. }) => {
                 // Nothing was pressed yet, and the window has to be in front
                 // again: the menu acts on whichever window is.
-                focus_exact_window(pid, window_id)
-                    .and_then(|()| unsafe { invoke_path(pid, &path) })
-                    .map_err(anyhow::Error::msg)
+                focus_exact_window_retrying(pid, window_id).map_err(anyhow::Error::msg)?;
+                may_have_pressed = true;
+                unsafe { invoke_path(pid, &path) }.map_err(anyhow::Error::msg)
             }
-            Err(BackgroundPressError::Other(message)) => Err(anyhow::anyhow!(message)),
+            Err(BackgroundPressError::Other(message)) => {
+                may_have_pressed = true;
+                Err(anyhow::anyhow!(message))
+            }
             Err(error @ BackgroundPressError::UnboundWindow { .. }) => Err(anyhow::anyhow!(
                 "the approved window did not become key: {error:?}"
             )),
         }
     })
     .map(|_| ())
+    .map_err(|error| FrontPressError {
+        message: error.to_string(),
+        may_have_pressed,
+    })
+}
+
+/// [`focus_exact_window`], again when it does not hold: a restore of the prior
+/// app that was already under way can still take the front back once.
+fn focus_exact_window_retrying(pid: i32, window_id: u32) -> Result<(), String> {
+    (0..2)
+        .find_map(|_| focus_exact_window(pid, window_id).ok())
+        .map_or_else(|| focus_exact_window(pid, window_id), Ok)
 }
 
 /// The file behind a document window (its `AXDocument` URL), if any.
